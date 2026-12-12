@@ -22,6 +22,8 @@ SimTurbo v1.0.1 原创时间轴引擎（全自研 C++23 闭环自适应节拍器
        timeline_guard 自动优雅让权为 COEXIST(Unclogger)，绝不冲突。
 """
 import functools
+import heapq
+import math
 import sys
 import time
 
@@ -108,8 +110,16 @@ def detect_external_scheduler(time_service_cls=None, modules_map=None):
                     if any(h in mod for h in _EXTERNAL_SCHEDULER_MOD_HINTS):
                         return "SFU"
                     return "EXTERNAL"
+                if getattr(upd, "__wrapped__", None) is not None:
+                    # 兼容先加载与后加载使用 @functools.wraps 的第三方 Mod（EA 原版 TimeService.update 无 __wrapped__）
+                    g_mod = str((getattr(upd, "__globals__", None) or {}).get("__name__", "") or "").lower()
+                    if not g_mod.startswith("simturbo_"):
+                        co_file = str(getattr(getattr(upd, "__code__", None), "co_filename", "") or "").lower()
+                        if any(h in g_mod or h in co_file for h in _EXTERNAL_SCHEDULER_MOD_HINTS):
+                            return "SFU"
+                        return "EXTERNAL"
                 if _OUR_TIME_UPDATE is not None:
-                    # 即使后加载 Mod 使用了 @functools.wraps 拷贝了 __module__ 和自定义属性，函数身份不同亦立即识破让权
+                    # 即使后加载 Mod 未设置 __wrapped__ 仅拷贝了 __module__，函数身份不同亦立即识破让权
                     return "EXTERNAL"
     return None
 
@@ -136,6 +146,14 @@ def detect_external_unclogger(timeline_cls=None, modules_map=None):
                     if any(h in mod for h in _EXTERNAL_UNCLOGGER_MOD_HINTS):
                         return "Unclogger"
                     return "EXTERNAL"
+                if getattr(sim_fn, "__wrapped__", None) is not None:
+                    # 兼容先加载与后加载使用 @functools.wraps 的第三方 Mod（EA 原版 Timeline.simulate 无 __wrapped__）
+                    g_mod = str((getattr(sim_fn, "__globals__", None) or {}).get("__name__", "") or "").lower()
+                    if not g_mod.startswith("simturbo_"):
+                        co_file = str(getattr(getattr(sim_fn, "__code__", None), "co_filename", "") or "").lower()
+                        if any(h in g_mod or h in co_file for h in _EXTERNAL_UNCLOGGER_MOD_HINTS):
+                            return "Unclogger"
+                        return "EXTERNAL"
                 if _OUR_TIMELINE_SIMULATE is not None:
                     return "EXTERNAL"
     return None
@@ -167,7 +185,10 @@ def notify_player_burst(duration_ms=1500.0):
     if native_mod is not None and hasattr(native_mod, "pacing_notify_player_burst"):
         native_mod.pacing_notify_player_burst(float(duration_ms))
         return
-    clamped = max(200.0, min(4000.0, float(duration_ms)))
+    dur = float(duration_ms)
+    if not math.isfinite(dur):
+        dur = 1500.0
+    clamped = max(200.0, min(4000.0, dur))
     if _PY_IS_PAUSED:
         if clamped > _PY_PENDING_BURST_MS:
             _PY_PENDING_BURST_MS = clamped
@@ -181,7 +202,7 @@ def notify_player_burst(duration_ms=1500.0):
 def _py_compute_budget(clock_speed, heap_size, base_ms=33.0):
     global _PY_PACING_BURST, _PY_PACING_PULSE, _PY_PACING_LAST_BUDGET
     global _PY_IS_PAUSED, _PY_PENDING_BURST_MS, _PY_BURST_UNTIL
-    safe_base = base_ms if (base_ms and base_ms > 4.0) else 33.0
+    safe_base = float(base_ms) if (base_ms is not None and math.isfinite(float(base_ms)) and float(base_ms) > 4.0) else 33.0
     if clock_speed <= 0:
         _PY_IS_PAUSED = True
         b = max(16.0, min(33.0, safe_base))
@@ -191,11 +212,11 @@ def _py_compute_budget(clock_speed, heap_size, base_ms=33.0):
     now = time.monotonic() * 1000.0
     if _PY_IS_PAUSED:
         _PY_IS_PAUSED = False
-        if _PY_PENDING_BURST_MS > 0.0:
-            until = now + _PY_PENDING_BURST_MS
-            if until > _PY_BURST_UNTIL:
-                _PY_BURST_UNTIL = until
-            _PY_PENDING_BURST_MS = 0.0
+    if _PY_PENDING_BURST_MS > 0.0:
+        until = now + _PY_PENDING_BURST_MS
+        if until > _PY_BURST_UNTIL:
+            _PY_BURST_UNTIL = until
+        _PY_PENDING_BURST_MS = 0.0
 
     if clock_speed == 2:
         min_ms, nom_ms, max_ms = 18.0, 28.0, 38.0
@@ -208,10 +229,13 @@ def _py_compute_budget(clock_speed, heap_size, base_ms=33.0):
 
     if now < _PY_BURST_UNTIL:
         _PY_PACING_BURST += 1
+        vip_cap = max(52.0, max_ms + 4.0)
         b = max(nom_ms + 14.0, 42.0)
         if heap_size > 250:
-            b = min(b + 4.0, 48.0)
-        b = max(34.0, min(52.0, b))
+            b = min(b + 4.0, vip_cap)
+        if _PY_EWMA_MS > 38.0:
+            b = max(36.0, b - (_PY_EWMA_MS - 38.0) * 0.25)
+        b = max(34.0, min(vip_cap, b))
     elif _PY_UNFINISHED_STREAK >= 6 and (_PY_UNFINISHED_STREAK % 6) == 0:
         _PY_PACING_PULSE += 1
         b = min(max_ms + 6.0, 60.0)
@@ -232,11 +256,19 @@ def _py_compute_budget(clock_speed, heap_size, base_ms=33.0):
 def _py_record_tick(elapsed_ms, finished, clock_speed=1):
     global _PY_EWMA_MS, _PY_UNFINISHED_STREAK, _PY_PACING_TOTAL, _PY_PACING_UNFINISHED
     global _PY_PACING_LAST_MS, _PY_PACING_PEAK_MS, _PY_IS_PAUSED
+    global _PY_PENDING_BURST_MS, _PY_BURST_UNTIL
     if clock_speed <= 0:
         _PY_IS_PAUSED = True
         return
-    _PY_IS_PAUSED = False
-    ms = max(0.0, min(5000.0, float(elapsed_ms)))
+    if _PY_IS_PAUSED:
+        _PY_IS_PAUSED = False
+        if _PY_PENDING_BURST_MS > 0.0:
+            until = time.monotonic() * 1000.0 + _PY_PENDING_BURST_MS
+            if until > _PY_BURST_UNTIL:
+                _PY_BURST_UNTIL = until
+            _PY_PENDING_BURST_MS = 0.0
+    raw_ms = float(elapsed_ms)
+    ms = min(raw_ms, 5000.0) if (math.isfinite(raw_ms) and raw_ms >= 0.0) else 0.0
     _PY_PACING_TOTAL += 1
     _PY_PACING_LAST_MS = ms
     if ms > _PY_PACING_PEAK_MS:
@@ -255,9 +287,11 @@ def _py_watchdog_eval(tl_id, finished, head_id, sim_now_ticks, elapsed_ms):
     global _PY_WD_EVALS, _PY_WD_TOTAL, _PY_WD_LIVELOCK, _PY_WD_STALL
     _PY_WD_EVALS += 1
     if finished or head_id == 0:
-        _PY_WD_SLOTS[tl_id] = [0, sim_now_ticks, 0, 0.0]
+        # 立即释放已完成/短命 sub_timeline 槽位，避免字典无限增长泄漏
+        _PY_WD_SLOTS.pop(tl_id, None)
         return 0, 0, 0.0
-    safe_ms = max(0.0, min(float(elapsed_ms), 1000.0))
+    raw_ms = float(elapsed_ms)
+    safe_ms = min(raw_ms, 1000.0) if (math.isfinite(raw_ms) and raw_ms >= 0.0) else 0.0
     slot = _PY_WD_SLOTS.get(tl_id)
     if slot is not None and slot[0] == head_id and slot[1] == sim_now_ticks:
         slot[2] += 1
@@ -269,14 +303,23 @@ def _py_watchdog_eval(tl_id, finished, head_id, sim_now_ticks, elapsed_ms):
     if st_ticks >= 40:
         _PY_WD_TOTAL += 1
         _PY_WD_LIVELOCK += 1
-        _PY_WD_SLOTS[tl_id] = [0, sim_now_ticks, 0, 0.0]
+        _PY_WD_SLOTS.pop(tl_id, None)
         return 1, st_ticks, st_ms
     if st_ticks >= 3 and st_ms >= 2500.0:
         _PY_WD_TOTAL += 1
         _PY_WD_STALL += 1
-        _PY_WD_SLOTS[tl_id] = [0, sim_now_ticks, 0, 0.0]
+        _PY_WD_SLOTS.pop(tl_id, None)
         return 2, st_ticks, st_ms
     return 0, st_ticks, st_ms
+
+
+def _unwrap_partial_callable(fn):
+    for _ in range(8):
+        if isinstance(fn, functools.partial):
+            fn = fn.func
+        else:
+            break
+    return fn
 
 
 def _inspect_culprit(handle):
@@ -289,27 +332,56 @@ def _inspect_culprit(handle):
         mod_name = getattr(cls, "__module__", "unknown") or "unknown"
         detail_parts = []
 
-        # 1. 若是 GeneratorElement：定位到具体生成器函数与来源模块/文件名
-        gen = getattr(target, "_generator", None)
+        # 1. 若是 GeneratorElement / SubclassableGeneratorElement：
+        #    EA elements.GeneratorElementBase 将运行中生成器保存在 self.generator（无下划线），
+        #    GeneratorElement 未启动态将工厂保存在 self.pending_generator；同时兼容自定义 _generator
+        gen = getattr(target, "generator", None)
+        if gen is None:
+            gen = getattr(target, "_generator", None)
         if gen is not None:
             gi_code = getattr(gen, "gi_code", None)
+            fn_file_base = ""
             if gi_code is not None:
                 fn_name = getattr(gi_code, "co_name", "")
                 fn_file = getattr(gi_code, "co_filename", "")
                 if fn_file:
-                    fn_file = fn_file.replace("\\", "/").split("/")[-1]
-                detail_parts.append("gen={}({})".format(fn_name, fn_file))
+                    fn_file_base = fn_file.replace("\\", "/").split("/")[-1]
+                detail_parts.append("gen={}({})".format(fn_name, fn_file_base))
             gi_frame = getattr(gen, "gi_frame", None)
             if gi_frame is not None:
                 g_mod = gi_frame.f_globals.get("__name__", "")
                 if g_mod:
                     mod_name = str(g_mod)
+            else:
+                pending_fb = getattr(target, "pending_generator", None)
+                if pending_fb is not None:
+                    p_fn = _unwrap_partial_callable(pending_fb)
+                    p_mod = getattr(p_fn, "__module__", None)
+                    if p_mod and p_mod not in ("elements", "scheduling"):
+                        mod_name = str(p_mod)
+                if mod_name in ("elements", "scheduling", "unknown") and fn_file_base:
+                    mod_name = str(fn_file_base)
+        else:
+            pending = getattr(target, "pending_generator", None)
+            if pending is not None:
+                p_fn = _unwrap_partial_callable(pending)
+                p_mod = getattr(p_fn, "__module__", None)
+                if p_mod and p_mod not in ("elements", "scheduling"):
+                    mod_name = str(p_mod)
+                p_name = getattr(p_fn, "__qualname__", None) or getattr(p_fn, "__name__", "")
+                p_code = getattr(p_fn, "__code__", None)
+                p_file = getattr(p_code, "co_filename", "") if p_code is not None else ""
+                if p_file:
+                    p_file = p_file.replace("\\", "/").split("/")[-1]
+                if p_name or p_file:
+                    detail_parts.append("gen={}({})".format(p_name, p_file))
 
-        # 2. 若是 FunctionElement / Callback 包装：提取真实回调函数所属 Mod 模块
+        # 2. 若是 FunctionElement / Callback 包装：提取真实回调函数所属 Mod 模块（自动解包 functools.partial）
         cb = getattr(target, "_callback", None) or getattr(target, "callback", None)
         if cb is not None:
-            cb_mod = getattr(cb, "__module__", None)
-            cb_name = getattr(cb, "__qualname__", None) or getattr(cb, "__name__", "")
+            cb_fn = _unwrap_partial_callable(cb)
+            cb_mod = getattr(cb_fn, "__module__", None)
+            cb_name = getattr(cb_fn, "__qualname__", None) or getattr(cb_fn, "__name__", "")
             if cb_mod and cb_mod not in ("elements", "scheduling"):
                 mod_name = str(cb_mod)
             if cb_name:
@@ -410,6 +482,74 @@ def _make_pacing_update(orig_update, services_mod, ts_logger):
     return _simturbo_time_service_update
 
 
+def _is_handle_due(cand, until):
+    cand_when = getattr(cand, "when", None)
+    if cand_when is not None and until is not None:
+        try:
+            if not (cand_when <= until):
+                return False, cand_when
+        except Exception:
+            return False, cand_when
+    return True, cand_when
+
+
+def _peek_due_live_head(heap, until, max_tombstones=256):
+    """
+    严格对齐 EA scheduling.Timeline.simulate (L185-L195) 的最小堆消费顺序：
+    - 热路径 O(1)：先看堆顶 heap[0]，若未到期 (when > until) 因最小堆性质直接返回 None；
+      若存活 (element is not None) 直接返回 heap[0]，零分配。
+    - 墓碑穿透路径：若堆顶为已到期的惰性墓碑 (element is None 且 when <= until)，
+      绝不修改原 self.heap，而是用局部最小堆 frontier 严格按 (when, ix) 堆序穿透展开
+      when <= until 的子节点，返回首个真实存活的到期句柄，避免堆顶墓碑致盲 Watchdog。
+    """
+    n = len(heap)
+    if n == 0:
+        return None
+    first = heap[0]
+    first_due, _ = _is_handle_due(first, until)
+    if not first_due:
+        return None
+    if getattr(first, "element", None) is not None:
+        return first
+
+    frontier = []
+
+    def _push_child(idx):
+        if idx >= n:
+            return
+        c = heap[idx]
+        due, c_when = _is_handle_due(c, until)
+        if not due:
+            return
+        raw_ix = getattr(c, "ix", None)
+        has_ix = isinstance(raw_ix, int) and not isinstance(raw_ix, bool)
+        key = (
+            0 if c_when is not None else 1,
+            c_when if c_when is not None else 0,
+            0 if has_ix else 1,
+            raw_ix if has_ix else idx,
+            idx,
+        )
+        heapq.heappush(frontier, (key, idx, c))
+
+    tombstones = 1
+    try:
+        _push_child(1)
+        _push_child(2)
+        while frontier:
+            _, idx, cand = heapq.heappop(frontier)
+            if getattr(cand, "element", None) is not None:
+                return cand
+            tombstones += 1
+            if tombstones >= max_tombstones:
+                return None
+            _push_child((idx << 1) + 1)
+            _push_child((idx << 1) + 2)
+    except Exception:
+        return None
+    return None
+
+
 def _make_watchdog_simulate(orig_simulate):
     @functools.wraps(orig_simulate)
     def _simturbo_timeline_simulate(self, until, *args, **kwargs):
@@ -438,8 +578,13 @@ def _make_watchdog_simulate(orig_simulate):
             if not result:
                 heap = getattr(self, "heap", None)
                 if heap:
-                    head = heap[0]
-                    head_id = id(head)
+                    # 严格对齐 EA Timeline.simulate (L185-L195)：
+                    # 仅监控存活(element is not None)且已到期(when <= until)的首个真实待执行句柄；
+                    # 若堆顶为已到期惰性墓碑(element is None)，按最小堆序只读穿透而不致盲 Watchdog
+                    cand = _peek_due_live_head(heap, until)
+                    if cand is not None:
+                        head = cand
+                        head_id = id(cand)
 
             if native_mod is not None and hasattr(native_mod, "watchdog_eval_tick"):
                 verdict, stuck_ticks, stuck_ms = native_mod.watchdog_eval_tick(

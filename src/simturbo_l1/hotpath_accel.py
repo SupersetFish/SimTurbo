@@ -23,7 +23,9 @@ from simturbo_l1.native_bridge import get_loaded_native, get_native
 
 _INSTALLED = False
 _ACTIVE_MODE = "OFF"  # "OFF" | "PY" | "NATIVE"
+_AOP_ID_HOOKED = False
 _ORIG = {}
+_OWNED_SLOTS = {}  # (id(owner), attr_name) -> installed descriptor/callable（防热切/关闭抹除后加载第三方 Mod）
 
 _WEAKREF_REF = weakref.ref
 _MISSING = object()
@@ -200,6 +202,7 @@ def _make_fast_base_ref(protected_callback_cls):
 
 def _make_fast_aop_target_property(orig_prop, fast_base_ref):
     _wref = _WEAKREF_REF
+    _obj_getattro = object.__getattribute__
     orig_fget = orig_prop.fget
 
     def fast_fget(self):
@@ -209,10 +212,18 @@ def _make_fast_aop_target_property(orig_prop, fast_base_ref):
     def fast_fset(self, target):
         if target is None:
             self._target = None
-        elif type(target).ref is fast_base_ref:
-            self._target = _wref(target)
-        else:
-            self._target = target.ref()
+            return
+        t_cls = type(target)
+        if t_cls.__getattribute__ is _obj_getattro:
+            t_dict = getattr(target, "__dict__", None)
+            if not (isinstance(t_dict, dict) and "ref" in t_dict):
+                for base_cls in t_cls.__mro__:
+                    if "ref" in base_cls.__dict__:
+                        if base_cls.__dict__["ref"] is fast_base_ref:
+                            self._target = _wref(target)
+                            return
+                        break
+        self._target = target.ref()
 
     return property(fast_fget if orig_fget is not None else None, fast_fset, orig_prop.fdel)
 
@@ -226,6 +237,128 @@ def _safe_setattr(owner, attr_name, value):
         return True
     except TypeError:
         return False
+
+
+def _get_raw_attr(owner, attr_name):
+    """零描述符触发读取 owner 自有属性（优先 __dict__，兼顾类与 Field 实例）。"""
+    d = getattr(owner, "__dict__", None)
+    if d is not None:
+        try:
+            if attr_name in d:
+                return d[attr_name]
+        except Exception:
+            pass
+    return getattr(owner, attr_name, _MISSING)
+
+
+def _is_owned_slot_current(owner, attr_name):
+    if owner is None:
+        return False
+    slot_key = (id(owner), attr_name)
+    installed_val = _OWNED_SLOTS.get(slot_key, _MISSING)
+    if installed_val is _MISSING:
+        return False
+    return _get_raw_attr(owner, attr_name) is installed_val
+
+
+def _safe_swap_attr(owner, attr_name, orig_val, new_val):
+    """带所有权身份守卫的属性替换：若槽位已被后加载第三方 Mod 覆写/包装则绝不覆盖抹除。"""
+    if owner is None:
+        return False
+    slot_key = (id(owner), attr_name)
+    expected = _OWNED_SLOTS.get(slot_key, orig_val)
+    cur = _get_raw_attr(owner, attr_name)
+    if cur is not expected:
+        return False
+    if cur is new_val:
+        if new_val is orig_val:
+            _OWNED_SLOTS.pop(slot_key, None)
+        else:
+            _OWNED_SLOTS[slot_key] = new_val
+        return True
+    if _safe_setattr(owner, attr_name, new_val):
+        if new_val is orig_val:
+            _OWNED_SLOTS.pop(slot_key, None)
+        else:
+            _OWNED_SLOTS[slot_key] = new_val
+        return True
+    return False
+
+
+def _safe_restore_attr(owner, attr_name, orig_val):
+    """带所有权身份守卫的属性还原：仅当当前属性严格为本模组所装对象时才还原，保护后加载第三方 Mod 钩子链。"""
+    if owner is None:
+        return False
+    slot_key = (id(owner), attr_name)
+    installed_val = _OWNED_SLOTS.get(slot_key, _MISSING)
+    if installed_val is _MISSING:
+        return False
+    if _get_raw_attr(owner, attr_name) is not installed_val:
+        return False
+    if _safe_setattr(owner, attr_name, orig_val):
+        _OWNED_SLOTS.pop(slot_key, None)
+        return True
+    return False
+
+
+def _is_vanilla_ea_func(fn, owner_cls, expected_mod):
+    """校验函数为未遭先加载第三方 Mod（含 @functools.wraps）改写的 EA 原版实现。"""
+    if fn is None or not callable(fn):
+        return False
+    if getattr(fn, "__wrapped__", None) is not None:
+        return False
+    fn_mod = str(getattr(fn, "__module__", "") or "")
+    owner_mod = str(getattr(owner_cls, "__module__", "") or "")
+    allowed = {expected_mod}
+    if owner_mod:
+        allowed.add(owner_mod)
+    return bool(fn_mod) and (fn_mod in allowed)
+
+
+def _is_vanilla_ea_attr(raw_desc, owner_cls, expected_mod, kind="func"):
+    """按 EA 原始描述符形态做同源校验，先加载第三方 Mod 改写/包装的单项自动优雅让权。"""
+    if raw_desc is None:
+        return False
+    if kind == "func":
+        return _is_vanilla_ea_func(raw_desc, owner_cls, expected_mod)
+    if kind == "classmethod":
+        if not isinstance(raw_desc, classmethod):
+            return False
+        return _is_vanilla_ea_func(raw_desc.__func__, owner_cls, expected_mod)
+    if kind == "staticmethod":
+        fn = raw_desc.__func__ if isinstance(raw_desc, staticmethod) else raw_desc
+        return _is_vanilla_ea_func(fn, owner_cls, expected_mod)
+    if kind == "property":
+        if type(raw_desc) is not property or raw_desc.fget is None:
+            return False
+        if not _is_vanilla_ea_func(raw_desc.fget, owner_cls, expected_mod):
+            return False
+        if raw_desc.fset is not None and not _is_vanilla_ea_func(raw_desc.fset, owner_cls, expected_mod):
+            return False
+        return True
+    if kind == "classproperty":
+        fget = getattr(raw_desc, "fget", None)
+        return fget is not None and _is_vanilla_ea_func(fget, owner_cls, expected_mod)
+    if kind == "flexmethod":
+        if getattr(raw_desc, "__wrapped__", None) is not None:
+            return False
+        inner = getattr(raw_desc, "__wrapped_method__", None)
+        return _is_vanilla_ea_func(inner, owner_cls, expected_mod)
+    if kind == "cached_classmethod":
+        if not isinstance(raw_desc, classmethod):
+            return False
+        wrapper = raw_desc.__func__
+        code = getattr(wrapper, "__code__", None)
+        closure = getattr(wrapper, "__closure__", None)
+        if code is None or not closure or code.co_freevars != ("debug_cache", "fn", "key_fn", "maxsize", "wrapper"):
+            return False
+        try:
+            if closure[0].cell_contents:
+                return False
+            return _is_vanilla_ea_func(closure[1].cell_contents, owner_cls, expected_mod)
+        except Exception:
+            return False
+    return False
 
 
 def _extract_shared_participant_types(shared_fn, participant_type_cls):
@@ -254,7 +387,7 @@ def _extract_shared_participant_types(shared_fn, participant_type_cls):
 
 def apply_state():
     """根据当前 CONFIG 状态动态启用 L2.3 原生/Python 热路径或 100% 无损还原。"""
-    global _ACTIVE_MODE
+    global _ACTIVE_MODE, _AOP_ID_HOOKED
     if not _INSTALLED:
         return
 
@@ -273,42 +406,42 @@ def apply_state():
         applied = 0
         # 1. CallableTestList.__call__
         ctl_cls = _ORIG.get("CallableTestList")
-        if ctl_cls is not None:
+        if ctl_cls is not None and "CallableTestList_call" in _ORIG:
             impl = (
                 native_mod.make_fast_callable_test_list_call()
                 if (want_native and hasattr(native_mod, "make_fast_callable_test_list_call"))
                 else _make_fast_callable_test_list_py()
             )
-            if _safe_setattr(ctl_cls, "__call__", impl):
+            if _safe_swap_attr(ctl_cls, "__call__", _ORIG["CallableTestList_call"], impl):
                 applied += 1
 
         # 2. enumdict.items
         ed_cls = _ORIG.get("enumdict")
-        if ed_cls is not None:
-            impl = (
-                native_mod.make_fast_enumdict_items()
-                if (want_native and hasattr(native_mod, "make_fast_enumdict_items"))
-                else _ORIG["enumdict_items"]
-            )
-            if _safe_setattr(ed_cls, "items", impl):
-                applied += 1
+        if ed_cls is not None and "enumdict_items" in _ORIG:
+            if want_native and hasattr(native_mod, "make_fast_enumdict_items"):
+                if _safe_swap_attr(ed_cls, "items", _ORIG["enumdict_items"], native_mod.make_fast_enumdict_items()):
+                    applied += 1
+            else:
+                _safe_restore_attr(ed_cls, "items", _ORIG["enumdict_items"])
 
         # 3. Posture.is_valid_target & is_valid_transition
         posture_cls = _ORIG.get("Posture")
         if posture_cls is not None:
-            if _safe_setattr(posture_cls, "is_valid_target", _ORIG["fast_is_valid_target"]):
-                applied += 1
-            if _safe_setattr(posture_cls, "is_valid_transition", _ORIG["fast_is_valid_transition"]):
-                applied += 1
+            if "Posture_is_valid_target" in _ORIG and "fast_is_valid_target" in _ORIG:
+                if _safe_swap_attr(posture_cls, "is_valid_target", _ORIG["Posture_is_valid_target"], _ORIG["fast_is_valid_target"]):
+                    applied += 1
+            if "Posture_is_valid_transition" in _ORIG and "fast_is_valid_transition" in _ORIG:
+                if _safe_swap_attr(posture_cls, "is_valid_transition", _ORIG["Posture_is_valid_transition"], _ORIG["fast_is_valid_transition"]):
+                    applied += 1
 
         # 4. BaseObject.ref & AffordanceObjectPair.target
         bo_cls = _ORIG.get("BaseObject")
-        if bo_cls is not None and "fast_base_ref" in _ORIG:
-            if _safe_setattr(bo_cls, "ref", _ORIG["fast_base_ref"]):
+        if bo_cls is not None and "BaseObject_ref" in _ORIG and "fast_base_ref" in _ORIG:
+            if _safe_swap_attr(bo_cls, "ref", _ORIG["BaseObject_ref"], _ORIG["fast_base_ref"]):
                 applied += 1
         aop_cls = _ORIG.get("AffordanceObjectPair")
-        if aop_cls is not None and "fast_aop_target" in _ORIG:
-            if _safe_setattr(aop_cls, "target", _ORIG["fast_aop_target"]):
+        if aop_cls is not None and "AffordanceObjectPair_target" in _ORIG and "fast_aop_target" in _ORIG:
+            if _safe_swap_attr(aop_cls, "target", _ORIG["AffordanceObjectPair_target"], _ORIG["fast_aop_target"]):
                 applied += 1
 
         # 5. [L2.4] Sim.sim_info（单跳零帧原生属性描述符，100% 透传原 setter）
@@ -319,10 +452,10 @@ def apply_state():
                 impl = native_mod.make_fast_attr_property(
                     "_sim_info", orig_si_prop.fget, orig_si_prop.fset
                 )
-                if _safe_setattr(sim_cls, "sim_info", impl):
+                if _safe_swap_attr(sim_cls, "sim_info", orig_si_prop, impl):
                     applied += 1
             else:
-                _safe_setattr(sim_cls, "sim_info", orig_si_prop)
+                _safe_restore_attr(sim_cls, "sim_info", orig_si_prop)
 
         # 6. [L2.4] HasSimInfoBasicMixin.species / .age + SimInfoBaseWrapper.age._get
         mixin_cls = _ORIG.get("HasSimInfoBasicMixin")
@@ -332,10 +465,10 @@ def apply_state():
                 impl = native_mod.make_fast_chained_attr_descr(
                     "_sim_info", "_species", orig_sp_prop.fget
                 )
-                if _safe_setattr(mixin_cls, "species", impl):
+                if _safe_swap_attr(mixin_cls, "species", orig_sp_prop, impl):
                     applied += 1
             else:
-                _safe_setattr(mixin_cls, "species", orig_sp_prop)
+                _safe_restore_attr(mixin_cls, "species", orig_sp_prop)
 
         age_enum = _ORIG.get("Age")
         if mixin_cls is not None and "Mixin_age" in _ORIG and age_enum is not None:
@@ -344,10 +477,10 @@ def apply_state():
                 impl = native_mod.make_fast_sim_enum_descr(
                     "_sim_info", "_base", "age", age_enum, orig_age_prop.fget
                 )
-                if _safe_setattr(mixin_cls, "age", impl):
+                if _safe_swap_attr(mixin_cls, "age", orig_age_prop, impl):
                     applied += 1
             else:
-                _safe_setattr(mixin_cls, "age", orig_age_prop)
+                _safe_restore_attr(mixin_cls, "age", orig_age_prop)
 
         age_field = _ORIG.get("SimInfoBaseWrapper_age_field")
         if age_field is not None and "SimInfoBaseWrapper_age_get" in _ORIG and age_enum is not None:
@@ -356,10 +489,10 @@ def apply_state():
                 impl = native_mod.make_fast_base_enum_getter(
                     age_enum, "_base", "age", orig_field_get
                 )
-                if _safe_setattr(age_field, "_get", impl):
+                if _safe_swap_attr(age_field, "_get", orig_field_get, impl):
                     applied += 1
             else:
-                _safe_setattr(age_field, "_get", orig_field_get)
+                _safe_restore_attr(age_field, "_get", orig_field_get)
 
         # 7. [L2.4] CompoundTestList.run_tests（双层 OR/AND 短路 C 引擎 + TestResult.TRUE 指针直比）
         ctl_test_cls = _ORIG.get("CompoundTestList")
@@ -368,10 +501,10 @@ def apply_state():
             orig_rt = _ORIG["CompoundTestList_run_tests"]
             if want_native and hasattr(native_mod, "make_fast_compound_test_list_run"):
                 impl = native_mod.make_fast_compound_test_list_run(tr_cls.TRUE, tr_cls, orig_rt)
-                if _safe_setattr(ctl_test_cls, "run_tests", impl):
+                if _safe_swap_attr(ctl_test_cls, "run_tests", orig_rt, impl):
                     applied += 1
             else:
-                _safe_setattr(ctl_test_cls, "run_tests", orig_rt)
+                _safe_restore_attr(ctl_test_cls, "run_tests", orig_rt)
 
         # 8. [L3.0] Resolver._get_participants_base + get_particpants_shared (O(1) 共享枚举守卫)
         res_cls = _ORIG.get("Resolver")
@@ -382,17 +515,17 @@ def apply_state():
             if want_native and hasattr(native_mod, "make_fast_shared_participants"):
                 if "Resolver_get_part_base" in _ORIG:
                     impl_base = native_mod.make_fast_shared_participants(res_part, shared_set, orig_shared_fn, 0)
-                    if _safe_setattr(res_cls, "_get_participants_base", impl_base):
+                    if _safe_swap_attr(res_cls, "_get_participants_base", _ORIG["Resolver_get_part_base"], impl_base):
                         applied += 1
                 if "Resolver_get_part_shared" in _ORIG:
                     impl_static = native_mod.make_fast_shared_participants(res_part, shared_set, orig_shared_fn, 1)
-                    if _safe_setattr(res_cls, "get_particpants_shared", staticmethod(impl_static)):
+                    if _safe_swap_attr(res_cls, "get_particpants_shared", _ORIG["Resolver_get_part_shared"], staticmethod(impl_static)):
                         applied += 1
             else:
                 if "Resolver_get_part_base" in _ORIG:
-                    _safe_setattr(res_cls, "_get_participants_base", _ORIG["Resolver_get_part_base"])
+                    _safe_restore_attr(res_cls, "_get_participants_base", _ORIG["Resolver_get_part_base"])
                 if "Resolver_get_part_shared" in _ORIG:
-                    _safe_setattr(res_cls, "get_particpants_shared", _ORIG["Resolver_get_part_shared"])
+                    _safe_restore_attr(res_cls, "get_particpants_shared", _ORIG["Resolver_get_part_shared"])
 
         # 9. [L3.0] DoubleObjectResolver.get_participants（零帧 Actor/Object/TargetSim 直出）
         dbl_res_cls = _ORIG.get("DoubleObjectResolver")
@@ -406,10 +539,10 @@ def apply_state():
                     _ORIG["DoubleObj_target_set"],
                     orig_dbl_gp,
                 )
-                if _safe_setattr(dbl_res_cls, "get_participants", impl):
+                if _safe_swap_attr(dbl_res_cls, "get_participants", orig_dbl_gp, impl):
                     applied += 1
             else:
-                _safe_setattr(dbl_res_cls, "get_participants", orig_dbl_gp)
+                _safe_restore_attr(dbl_res_cls, "get_participants", orig_dbl_gp)
 
         # 10. [L3.0] Resolver.__call__（零帧调度 + DoubleObjectResolver 四帧合一内联直通）
         if res_cls is not None and "Resolver_call" in _ORIG:
@@ -425,86 +558,86 @@ def apply_state():
                     _ORIG.get("DoubleObj_source_set"),
                     _ORIG.get("DoubleObj_target_set"),
                 )
-                if _safe_setattr(res_cls, "__call__", impl):
+                if _safe_swap_attr(res_cls, "__call__", orig_rc, impl):
                     applied += 1
             else:
-                _safe_setattr(res_cls, "__call__", orig_rc)
+                _safe_restore_attr(res_cls, "__call__", orig_rc)
 
         # 11. [L3.0] TestSetInstance.__new__（零帧直连 CompoundTestList.run_tests）
         tsi_cls = _ORIG.get("TestSetInstance")
         if tsi_cls is not None and tr_cls is not None and "TestSetInstance_new_fn" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_test_set_new"):
                 impl = native_mod.make_fast_test_set_new(tr_cls, tr_cls.TRUE, _ORIG["TestSetInstance_new_fn"])
-                if _safe_setattr(tsi_cls, "__new__", staticmethod(impl)):
+                if _safe_swap_attr(tsi_cls, "__new__", _ORIG["TestSetInstance_new_raw"], staticmethod(impl)):
                     applied += 1
             else:
-                _safe_setattr(tsi_cls, "__new__", _ORIG["TestSetInstance_new_raw"])
+                _safe_restore_attr(tsi_cls, "__new__", _ORIG["TestSetInstance_new_raw"])
 
         # 12. [L3.0] sims4.utils.classproperty.__get__ + Interaction.commodity_flags（零帧 frozenset 直出）
         cp_cls = _ORIG.get("classproperty")
         if cp_cls is not None and "classproperty_get" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_classproperty_get"):
-                if _safe_setattr(cp_cls, "__get__", native_mod.make_fast_classproperty_get()):
+                if _safe_swap_attr(cp_cls, "__get__", _ORIG["classproperty_get"], native_mod.make_fast_classproperty_get()):
                     applied += 1
             else:
-                _safe_setattr(cp_cls, "__get__", _ORIG["classproperty_get"])
+                _safe_restore_attr(cp_cls, "__get__", _ORIG["classproperty_get"])
 
         inter_cls = _ORIG.get("Interaction")
         if inter_cls is not None and "Interaction_commodity_flags" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_frozenset_classprop"):
-                if _safe_setattr(inter_cls, "commodity_flags", native_mod.make_fast_frozenset_classprop("_commodity_flags")):
+                if _safe_swap_attr(inter_cls, "commodity_flags", _ORIG["Interaction_commodity_flags"], native_mod.make_fast_frozenset_classprop("_commodity_flags")):
                     applied += 1
             else:
-                _safe_setattr(inter_cls, "commodity_flags", _ORIG["Interaction_commodity_flags"])
+                _safe_restore_attr(inter_cls, "commodity_flags", _ORIG["Interaction_commodity_flags"])
 
         # 13. [L3.0] Interaction.is_affordance_available（零帧类方法描述符）
         expected_is_avail = _ORIG.get("Interaction_is_avail_fn")
         if inter_cls is not None and "Interaction_is_avail_fn" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_is_affordance_available"):
                 impl = native_mod.make_fast_is_affordance_available(_ORIG["Interaction_is_avail_fn"])
-                if _safe_setattr(inter_cls, "is_affordance_available", impl):
+                if _safe_swap_attr(inter_cls, "is_affordance_available", _ORIG["Interaction_is_avail_raw"], impl):
                     expected_is_avail = impl
                     applied += 1
             else:
-                _safe_setattr(inter_cls, "is_affordance_available", _ORIG["Interaction_is_avail_raw"])
+                _safe_restore_attr(inter_cls, "is_affordance_available", _ORIG["Interaction_is_avail_raw"])
 
         # 14. [L3.0] Definition.has_build_buy_tag（零 set 分配标签查表）
         def_cls = _ORIG.get("Definition")
         if def_cls is not None and "Definition_has_bb_tag" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_has_build_buy_tag"):
-                if _safe_setattr(def_cls, "has_build_buy_tag", native_mod.make_fast_has_build_buy_tag()):
+                if _safe_swap_attr(def_cls, "has_build_buy_tag", _ORIG["Definition_has_bb_tag"], native_mod.make_fast_has_build_buy_tag()):
                     applied += 1
             else:
-                _safe_setattr(def_cls, "has_build_buy_tag", _ORIG["Definition_has_bb_tag"])
+                _safe_restore_attr(def_cls, "has_build_buy_tag", _ORIG["Definition_has_bb_tag"])
 
         # 15. [L3.0] sims4.math.LinearCurve.get（纯双精度寄存器线性插值）
         lc_cls = _ORIG.get("LinearCurve")
         if lc_cls is not None and "LinearCurve_get" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_linear_curve_get"):
                 impl = native_mod.make_fast_linear_curve_get(_ORIG["LinearCurve_get"])
-                if _safe_setattr(lc_cls, "get", impl):
+                if _safe_swap_attr(lc_cls, "get", _ORIG["LinearCurve_get"], impl):
                     applied += 1
             else:
-                _safe_setattr(lc_cls, "get", _ORIG["LinearCurve_get"])
+                _safe_restore_attr(lc_cls, "get", _ORIG["LinearCurve_get"])
 
         # 16. [L3.0] _SuperInteractionAutonomy._satisfies_active_desire（零分配交集判定）
         sia_cls = _ORIG.get("_SuperInteractionAutonomy")
         if sia_cls is not None and "SIA_satisfies_desire" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_satisfies_active_desire"):
-                if _safe_setattr(sia_cls, "_satisfies_active_desire", native_mod.make_fast_satisfies_active_desire()):
+                if _safe_swap_attr(sia_cls, "_satisfies_active_desire", _ORIG["SIA_satisfies_desire"], native_mod.make_fast_satisfies_active_desire()):
                     applied += 1
             else:
-                _safe_setattr(sia_cls, "_satisfies_active_desire", _ORIG["SIA_satisfies_desire"])
+                _safe_restore_attr(sia_cls, "_satisfies_active_desire", _ORIG["SIA_satisfies_desire"])
 
         # 17. [L3.0] EventManagerService._process_test_event（零监听快路径）
         ems_cls = _ORIG.get("EventManagerService")
         if ems_cls is not None and "EMS_process_test_event" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_event_process_test_event"):
                 impl = native_mod.make_fast_event_process_test_event(_ORIG["EMS_process_test_event"])
-                if _safe_setattr(ems_cls, "_process_test_event", impl):
+                if _safe_swap_attr(ems_cls, "_process_test_event", _ORIG["EMS_process_test_event"], impl):
                     applied += 1
             else:
-                _safe_setattr(ems_cls, "_process_test_event", _ORIG["EMS_process_test_event"])
+                _safe_restore_attr(ems_cls, "_process_test_event", _ORIG["EMS_process_test_event"])
 
         # 18. [4.0] SuperInteraction.potential_interactions（统一 AOP ID 源 + 零生成器 C++23 AOP 构造管线）
         si_cls = _ORIG.get("SuperInteraction")
@@ -513,10 +646,12 @@ def apply_state():
             if want_native and hasattr(native_mod, "make_fast_potential_interactions"):
                 orig_id_gen = _ORIG.get("AffordanceObjectPair_get_next_aop_id")
                 if orig_id_gen is not None and hasattr(native_mod, "next_aop_id") and hasattr(native_mod, "sync_aop_id_counter"):
-                    cur_uid = getattr(orig_id_gen, "_next_uid", None)
-                    if isinstance(cur_uid, int) and cur_uid >= 1:
-                        native_mod.sync_aop_id_counter(cur_uid)
-                    _safe_setattr(aop_cls_4, "get_next_aop_id", staticmethod(native_mod.next_aop_id))
+                    if not _AOP_ID_HOOKED:
+                        cur_uid = getattr(orig_id_gen, "next_uid", None)
+                        if isinstance(cur_uid, int) and cur_uid >= 0:
+                            native_mod.sync_aop_id_counter(cur_uid)
+                    if _safe_swap_attr(aop_cls_4, "get_next_aop_id", orig_id_gen, staticmethod(native_mod.next_aop_id)):
+                        _AOP_ID_HOOKED = True
                 impl = native_mod.make_fast_potential_interactions(
                     aop_cls_4,
                     _ORIG["SOURCE_AUTONOMY"],
@@ -524,36 +659,47 @@ def apply_state():
                     _ORIG.get("SI_generate_aop_fn"),
                     _ORIG.get("fast_base_ref"),
                     _ORIG.get("AffordanceObjectPair_init"),
+                    _ORIG.get("SI_can_rally_fn"),
+                    _ORIG.get("InteractionContext_sim_prop"),
                 )
-                if _safe_setattr(si_cls, "potential_interactions", impl):
+                if _safe_swap_attr(si_cls, "potential_interactions", _ORIG["SI_potential_interactions_raw"], impl):
                     applied += 1
             else:
-                if "AffordanceObjectPair_get_next_aop_id" in _ORIG:
-                    _safe_setattr(aop_cls_4, "get_next_aop_id", _ORIG["AffordanceObjectPair_get_next_aop_id"])
-                _safe_setattr(si_cls, "potential_interactions", _ORIG["SI_potential_interactions_raw"])
+                if _AOP_ID_HOOKED and "AffordanceObjectPair_get_next_aop_id" in _ORIG:
+                    orig_id_gen = _ORIG["AffordanceObjectPair_get_next_aop_id"]
+                    if _is_owned_slot_current(aop_cls_4, "get_next_aop_id"):
+                        loaded_native = get_loaded_native()
+                        if loaded_native is not None and hasattr(loaded_native, "get_aop_id_counter") and hasattr(orig_id_gen, "next_uid"):
+                            try:
+                                orig_id_gen.next_uid = int(loaded_native.get_aop_id_counter())
+                            except Exception:
+                                pass
+                        _safe_restore_attr(aop_cls_4, "get_next_aop_id", orig_id_gen)
+                    _AOP_ID_HOOKED = False
+                _safe_restore_attr(si_cls, "potential_interactions", _ORIG["SI_potential_interactions_raw"])
 
         # 19. [4.0] ScriptObject.super_affordances（静态过滤缓存 + 三阶段零帧 C 迭代器）
         so_cls = _ORIG.get("ScriptObject")
         if so_cls is not None and "ScriptObject_super_affordances_fn" in _ORIG:
-            if want_native and hasattr(native_mod, "make_fast_super_affordances"):
+            if want_native and hasattr(native_mod, "make_fast_super_affordances") and expected_is_avail is not None:
                 impl = native_mod.make_fast_super_affordances(
                     _ORIG["ScriptObject_super_affordances_fn"],
                     expected_is_avail,
                 )
-                if _safe_setattr(so_cls, "super_affordances", impl):
+                if _safe_swap_attr(so_cls, "super_affordances", _ORIG["ScriptObject_super_affordances_raw"], impl):
                     applied += 1
             else:
-                _safe_setattr(so_cls, "super_affordances", _ORIG["ScriptObject_super_affordances_raw"])
+                _safe_restore_attr(so_cls, "super_affordances", _ORIG["ScriptObject_super_affordances_raw"])
 
         # 20. [4.0] PostureManifestEntry.intersect（不可变双参纯函数 8192 项 C 记忆化）
         pme_cls = _ORIG.get("PostureManifestEntry")
         if pme_cls is not None and "PME_intersect" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_pair_memo"):
                 impl = native_mod.make_fast_pair_memo(_ORIG["PME_intersect"], 8192)
-                if _safe_setattr(pme_cls, "intersect", impl):
+                if _safe_swap_attr(pme_cls, "intersect", _ORIG["PME_intersect"], impl):
                     applied += 1
             else:
-                _safe_setattr(pme_cls, "intersect", _ORIG["PME_intersect"])
+                _safe_restore_attr(pme_cls, "intersect", _ORIG["PME_intersect"])
 
         _ACTIVE_MODE = target_mode
         CONFIG.record_stat("hotpath_accel_applied", applied)
@@ -563,114 +709,116 @@ def apply_state():
 
 
 def restore_orig():
-    global _ACTIVE_MODE
+    global _ACTIVE_MODE, _AOP_ID_HOOKED
     ctl_cls = _ORIG.get("CallableTestList")
     if ctl_cls is not None and "CallableTestList_call" in _ORIG:
-        _safe_setattr(ctl_cls, "__call__", _ORIG["CallableTestList_call"])
+        _safe_restore_attr(ctl_cls, "__call__", _ORIG["CallableTestList_call"])
 
     ed_cls = _ORIG.get("enumdict")
     if ed_cls is not None and "enumdict_items" in _ORIG:
-        _safe_setattr(ed_cls, "items", _ORIG["enumdict_items"])
+        _safe_restore_attr(ed_cls, "items", _ORIG["enumdict_items"])
 
     posture_cls = _ORIG.get("Posture")
     if posture_cls is not None:
         if "Posture_is_valid_target" in _ORIG:
-            _safe_setattr(posture_cls, "is_valid_target", _ORIG["Posture_is_valid_target"])
+            _safe_restore_attr(posture_cls, "is_valid_target", _ORIG["Posture_is_valid_target"])
         if "Posture_is_valid_transition" in _ORIG:
-            _safe_setattr(posture_cls, "is_valid_transition", _ORIG["Posture_is_valid_transition"])
+            _safe_restore_attr(posture_cls, "is_valid_transition", _ORIG["Posture_is_valid_transition"])
 
     bo_cls = _ORIG.get("BaseObject")
     if bo_cls is not None and "BaseObject_ref" in _ORIG:
-        _safe_setattr(bo_cls, "ref", _ORIG["BaseObject_ref"])
+        _safe_restore_attr(bo_cls, "ref", _ORIG["BaseObject_ref"])
 
     aop_cls = _ORIG.get("AffordanceObjectPair")
     if aop_cls is not None:
         if "AffordanceObjectPair_target" in _ORIG:
-            _safe_setattr(aop_cls, "target", _ORIG["AffordanceObjectPair_target"])
-        if "AffordanceObjectPair_get_next_aop_id" in _ORIG:
+            _safe_restore_attr(aop_cls, "target", _ORIG["AffordanceObjectPair_target"])
+        if _AOP_ID_HOOKED and "AffordanceObjectPair_get_next_aop_id" in _ORIG:
             orig_id_gen = _ORIG["AffordanceObjectPair_get_next_aop_id"]
-            loaded_native = get_loaded_native()
-            if loaded_native is not None and hasattr(loaded_native, "get_aop_id_counter") and hasattr(orig_id_gen, "_next_uid"):
-                try:
-                    orig_id_gen._next_uid = int(loaded_native.get_aop_id_counter())
-                except Exception:
-                    pass
-            _safe_setattr(aop_cls, "get_next_aop_id", orig_id_gen)
+            if _is_owned_slot_current(aop_cls, "get_next_aop_id"):
+                loaded_native = get_loaded_native()
+                if loaded_native is not None and hasattr(loaded_native, "get_aop_id_counter") and hasattr(orig_id_gen, "next_uid"):
+                    try:
+                        orig_id_gen.next_uid = int(loaded_native.get_aop_id_counter())
+                    except Exception:
+                        pass
+                _safe_restore_attr(aop_cls, "get_next_aop_id", orig_id_gen)
+            _AOP_ID_HOOKED = False
 
     sim_cls = _ORIG.get("Sim")
     if sim_cls is not None and "Sim_sim_info" in _ORIG:
-        _safe_setattr(sim_cls, "sim_info", _ORIG["Sim_sim_info"])
+        _safe_restore_attr(sim_cls, "sim_info", _ORIG["Sim_sim_info"])
 
     mixin_cls = _ORIG.get("HasSimInfoBasicMixin")
     if mixin_cls is not None:
         if "Mixin_species" in _ORIG:
-            _safe_setattr(mixin_cls, "species", _ORIG["Mixin_species"])
+            _safe_restore_attr(mixin_cls, "species", _ORIG["Mixin_species"])
         if "Mixin_age" in _ORIG:
-            _safe_setattr(mixin_cls, "age", _ORIG["Mixin_age"])
+            _safe_restore_attr(mixin_cls, "age", _ORIG["Mixin_age"])
 
     age_field = _ORIG.get("SimInfoBaseWrapper_age_field")
     if age_field is not None and "SimInfoBaseWrapper_age_get" in _ORIG:
-        _safe_setattr(age_field, "_get", _ORIG["SimInfoBaseWrapper_age_get"])
+        _safe_restore_attr(age_field, "_get", _ORIG["SimInfoBaseWrapper_age_get"])
 
     ctl_test_cls = _ORIG.get("CompoundTestList")
     if ctl_test_cls is not None and "CompoundTestList_run_tests" in _ORIG:
-        _safe_setattr(ctl_test_cls, "run_tests", _ORIG["CompoundTestList_run_tests"])
+        _safe_restore_attr(ctl_test_cls, "run_tests", _ORIG["CompoundTestList_run_tests"])
 
     res_cls = _ORIG.get("Resolver")
     if res_cls is not None:
         if "Resolver_get_part_base" in _ORIG:
-            _safe_setattr(res_cls, "_get_participants_base", _ORIG["Resolver_get_part_base"])
+            _safe_restore_attr(res_cls, "_get_participants_base", _ORIG["Resolver_get_part_base"])
         if "Resolver_get_part_shared" in _ORIG:
-            _safe_setattr(res_cls, "get_particpants_shared", _ORIG["Resolver_get_part_shared"])
+            _safe_restore_attr(res_cls, "get_particpants_shared", _ORIG["Resolver_get_part_shared"])
         if "Resolver_call" in _ORIG:
-            _safe_setattr(res_cls, "__call__", _ORIG["Resolver_call"])
+            _safe_restore_attr(res_cls, "__call__", _ORIG["Resolver_call"])
 
     dbl_res_cls = _ORIG.get("DoubleObjectResolver")
     if dbl_res_cls is not None and "DoubleObj_get_part" in _ORIG:
-        _safe_setattr(dbl_res_cls, "get_participants", _ORIG["DoubleObj_get_part"])
+        _safe_restore_attr(dbl_res_cls, "get_participants", _ORIG["DoubleObj_get_part"])
 
     tsi_cls = _ORIG.get("TestSetInstance")
     if tsi_cls is not None and "TestSetInstance_new_raw" in _ORIG:
-        _safe_setattr(tsi_cls, "__new__", _ORIG["TestSetInstance_new_raw"])
+        _safe_restore_attr(tsi_cls, "__new__", _ORIG["TestSetInstance_new_raw"])
 
     cp_cls = _ORIG.get("classproperty")
     if cp_cls is not None and "classproperty_get" in _ORIG:
-        _safe_setattr(cp_cls, "__get__", _ORIG["classproperty_get"])
+        _safe_restore_attr(cp_cls, "__get__", _ORIG["classproperty_get"])
 
     inter_cls = _ORIG.get("Interaction")
     if inter_cls is not None:
         if "Interaction_commodity_flags" in _ORIG:
-            _safe_setattr(inter_cls, "commodity_flags", _ORIG["Interaction_commodity_flags"])
+            _safe_restore_attr(inter_cls, "commodity_flags", _ORIG["Interaction_commodity_flags"])
         if "Interaction_is_avail_raw" in _ORIG:
-            _safe_setattr(inter_cls, "is_affordance_available", _ORIG["Interaction_is_avail_raw"])
+            _safe_restore_attr(inter_cls, "is_affordance_available", _ORIG["Interaction_is_avail_raw"])
 
     def_cls = _ORIG.get("Definition")
     if def_cls is not None and "Definition_has_bb_tag" in _ORIG:
-        _safe_setattr(def_cls, "has_build_buy_tag", _ORIG["Definition_has_bb_tag"])
+        _safe_restore_attr(def_cls, "has_build_buy_tag", _ORIG["Definition_has_bb_tag"])
 
     lc_cls = _ORIG.get("LinearCurve")
     if lc_cls is not None and "LinearCurve_get" in _ORIG:
-        _safe_setattr(lc_cls, "get", _ORIG["LinearCurve_get"])
+        _safe_restore_attr(lc_cls, "get", _ORIG["LinearCurve_get"])
 
     sia_cls = _ORIG.get("_SuperInteractionAutonomy")
     if sia_cls is not None and "SIA_satisfies_desire" in _ORIG:
-        _safe_setattr(sia_cls, "_satisfies_active_desire", _ORIG["SIA_satisfies_desire"])
+        _safe_restore_attr(sia_cls, "_satisfies_active_desire", _ORIG["SIA_satisfies_desire"])
 
     ems_cls = _ORIG.get("EventManagerService")
     if ems_cls is not None and "EMS_process_test_event" in _ORIG:
-        _safe_setattr(ems_cls, "_process_test_event", _ORIG["EMS_process_test_event"])
+        _safe_restore_attr(ems_cls, "_process_test_event", _ORIG["EMS_process_test_event"])
 
     si_cls = _ORIG.get("SuperInteraction")
     if si_cls is not None and "SI_potential_interactions_raw" in _ORIG:
-        _safe_setattr(si_cls, "potential_interactions", _ORIG["SI_potential_interactions_raw"])
+        _safe_restore_attr(si_cls, "potential_interactions", _ORIG["SI_potential_interactions_raw"])
 
     so_cls = _ORIG.get("ScriptObject")
     if so_cls is not None and "ScriptObject_super_affordances_raw" in _ORIG:
-        _safe_setattr(so_cls, "super_affordances", _ORIG["ScriptObject_super_affordances_raw"])
+        _safe_restore_attr(so_cls, "super_affordances", _ORIG["ScriptObject_super_affordances_raw"])
 
     pme_cls = _ORIG.get("PostureManifestEntry")
     if pme_cls is not None and "PME_intersect" in _ORIG:
-        _safe_setattr(pme_cls, "intersect", _ORIG["PME_intersect"])
+        _safe_restore_attr(pme_cls, "intersect", _ORIG["PME_intersect"])
 
     clear_hotpath_caches()
 
@@ -705,16 +853,20 @@ def install():
 
     try:
         from sims4.callback_utils import CallableTestList, protected_callback
-        _ORIG["CallableTestList"] = CallableTestList
-        _ORIG["CallableTestList_call"] = CallableTestList.__dict__["__call__"]
         _ORIG["protected_callback"] = protected_callback
+        ctl_call = CallableTestList.__dict__.get("__call__")
+        if _is_vanilla_ea_attr(ctl_call, CallableTestList, "sims4.callback_utils", "func"):
+            _ORIG["CallableTestList"] = CallableTestList
+            _ORIG["CallableTestList_call"] = ctl_call
     except Exception:
         pass
 
     try:
         from sims4.collections import enumdict
-        _ORIG["enumdict"] = enumdict
-        _ORIG["enumdict_items"] = enumdict.__dict__["items"]
+        ed_items = enumdict.__dict__.get("items")
+        if _is_vanilla_ea_attr(ed_items, enumdict, "sims4.collections", "func"):
+            _ORIG["enumdict"] = enumdict
+            _ORIG["enumdict_items"] = ed_items
     except Exception:
         pass
 
@@ -723,35 +875,41 @@ def install():
         from event_testing.resolver import DoubleObjectResolver
         from postures.posture import Posture
         _ORIG["Posture"] = Posture
-        _ORIG["Posture_is_valid_target"] = Posture.__dict__["is_valid_target"]
-        _ORIG["Posture_is_valid_transition"] = Posture.__dict__["is_valid_transition"]
-        _ORIG["fast_is_valid_target"] = _make_fast_is_valid_target(caches, DoubleObjectResolver)
-        _ORIG["fast_is_valid_transition"] = _make_fast_is_valid_transition()
+        raw_ivt = Posture.__dict__.get("is_valid_target")
+        if _is_vanilla_ea_attr(raw_ivt, Posture, "postures.posture", "cached_classmethod"):
+            _ORIG["Posture_is_valid_target"] = raw_ivt
+            _ORIG["fast_is_valid_target"] = _make_fast_is_valid_target(caches, DoubleObjectResolver)
+        raw_ivtr = Posture.__dict__.get("is_valid_transition")
+        if _is_vanilla_ea_attr(raw_ivtr, Posture, "postures.posture", "classmethod"):
+            _ORIG["Posture_is_valid_transition"] = raw_ivtr
+            _ORIG["fast_is_valid_transition"] = _make_fast_is_valid_transition()
     except Exception:
         pass
 
     try:
         from objects.base_object import BaseObject
         pc = _ORIG.get("protected_callback")
-        if pc is not None:
+        raw_ref = BaseObject.__dict__.get("ref")
+        if pc is not None and _is_vanilla_ea_attr(raw_ref, BaseObject, "objects.base_object", "func"):
             _ORIG["BaseObject"] = BaseObject
-            _ORIG["BaseObject_ref"] = BaseObject.__dict__["ref"]
+            _ORIG["BaseObject_ref"] = raw_ref
             fast_ref = _make_fast_base_ref(pc)
             _ORIG["fast_base_ref"] = fast_ref
 
             from interactions.aop import AffordanceObjectPair
             _ORIG["AffordanceObjectPair"] = AffordanceObjectPair
-            orig_prop = AffordanceObjectPair.__dict__["target"]
-            _ORIG["AffordanceObjectPair_target"] = orig_prop
-            _ORIG["fast_aop_target"] = _make_fast_aop_target_property(orig_prop, fast_ref)
+            orig_prop = AffordanceObjectPair.__dict__.get("target")
+            if _is_vanilla_ea_attr(orig_prop, AffordanceObjectPair, "interactions.aop", "property"):
+                _ORIG["AffordanceObjectPair_target"] = orig_prop
+                _ORIG["fast_aop_target"] = _make_fast_aop_target_property(orig_prop, fast_ref)
     except Exception:
         pass
 
-    # [L2.4] Sim.sim_info 原生单跳属性（仅拦截纯 Python property 且保留完整 setter）
+    # [L2.4] Sim.sim_info 原生单跳属性（仅拦截纯 EA 原版 property 且保留完整 setter）
     try:
         from sims.sim import Sim
         si_prop = Sim.__dict__.get("sim_info")
-        if isinstance(si_prop, property) and si_prop.fget is not None:
+        if _is_vanilla_ea_attr(si_prop, Sim, "sims.sim", "property"):
             _ORIG["Sim"] = Sim
             _ORIG["Sim_sim_info"] = si_prop
     except Exception:
@@ -764,10 +922,10 @@ def install():
         _ORIG["Age"] = Age
         _ORIG["HasSimInfoBasicMixin"] = HasSimInfoBasicMixin
         sp_prop = HasSimInfoBasicMixin.__dict__.get("species")
-        if isinstance(sp_prop, property) and sp_prop.fget is not None and sp_prop.fset is None:
+        if _is_vanilla_ea_attr(sp_prop, HasSimInfoBasicMixin, "sims.sim_info_mixin", "property") and sp_prop.fset is None:
             _ORIG["Mixin_species"] = sp_prop
         age_prop = HasSimInfoBasicMixin.__dict__.get("age")
-        if isinstance(age_prop, property) and age_prop.fget is not None and age_prop.fset is None:
+        if _is_vanilla_ea_attr(age_prop, HasSimInfoBasicMixin, "sims.sim_info_mixin", "property") and age_prop.fset is None:
             _ORIG["Mixin_age"] = age_prop
     except Exception:
         pass
@@ -777,9 +935,10 @@ def install():
         from sims.sim_info_types import Age
         _ORIG.setdefault("Age", Age)
         age_field = SimInfoBaseWrapper.__dict__.get("age")
-        if age_field is not None and hasattr(age_field, "_get") and callable(getattr(age_field, "_get", None)):
+        age_get = getattr(age_field, "_get", None) if age_field is not None else None
+        if age_field is not None and _is_vanilla_ea_func(age_get, SimInfoBaseWrapper, "sims.sim_info_base_wrapper"):
             _ORIG["SimInfoBaseWrapper_age_field"] = age_field
-            _ORIG["SimInfoBaseWrapper_age_get"] = age_field._get
+            _ORIG["SimInfoBaseWrapper_age_get"] = age_get
     except Exception:
         pass
 
@@ -788,7 +947,7 @@ def install():
         from event_testing.results import TestResult
         from event_testing.tests import CompoundTestList
         rt_fn = CompoundTestList.__dict__.get("run_tests")
-        if rt_fn is not None and hasattr(TestResult, "TRUE"):
+        if _is_vanilla_ea_attr(rt_fn, CompoundTestList, "event_testing.tests", "func") and hasattr(TestResult, "TRUE"):
             _ORIG["CompoundTestList"] = CompoundTestList
             _ORIG["TestResult"] = TestResult
             _ORIG["CompoundTestList_run_tests"] = rt_fn
@@ -813,18 +972,18 @@ def install():
             if single_types is not None:
                 _ORIG["SINGLE_TYPES"] = frozenset(single_types)
                 rc = res_cls.__dict__.get("__call__")
-                if rc is not None:
+                if _is_vanilla_ea_attr(rc, res_cls, "event_testing.resolver", "func"):
                     _ORIG["Resolver_call"] = rc
             raw_shared = res_cls.__dict__.get("get_particpants_shared")
             shared_fn = raw_shared.__func__ if isinstance(raw_shared, staticmethod) else raw_shared
-            if shared_fn is not None:
+            if _is_vanilla_ea_attr(raw_shared, res_cls, "event_testing.resolver", "staticmethod"):
                 shared_set = _extract_shared_participant_types(shared_fn, ParticipantType)
                 if shared_set:
                     _ORIG["SharedParticipantTypes"] = shared_set
                     _ORIG["Resolver_shared_fn"] = shared_fn
                     _ORIG["Resolver_get_part_shared"] = raw_shared
                     gpb = res_cls.__dict__.get("_get_participants_base")
-                    if gpb is not None:
+                    if _is_vanilla_ea_attr(gpb, res_cls, "event_testing.resolver", "func"):
                         _ORIG["Resolver_get_part_base"] = gpb
             if dbl_cls is not None and from_ev is not None:
                 src_set = frozenset(
@@ -846,7 +1005,7 @@ def install():
                     if v is not None
                 )
                 dbl_gp = dbl_cls.__dict__.get("get_participants")
-                if dbl_gp is not None and src_set and tgt_set:
+                if _is_vanilla_ea_attr(dbl_gp, dbl_cls, "event_testing.resolver", "func") and src_set and tgt_set:
                     _ORIG["DoubleObjectResolver"] = dbl_cls
                     _ORIG["DoubleObj_get_part"] = dbl_gp
                     _ORIG["DoubleObj_source_set"] = src_set
@@ -861,7 +1020,7 @@ def install():
         _ORIG.setdefault("TestResult", TestResult)
         raw_new = TestSetInstance.__dict__.get("__new__")
         fn_new = raw_new.__func__ if isinstance(raw_new, staticmethod) else raw_new
-        if raw_new is not None and callable(fn_new):
+        if _is_vanilla_ea_attr(raw_new, TestSetInstance, "event_testing.tests", "staticmethod"):
             _ORIG["TestSetInstance"] = TestSetInstance
             _ORIG["TestSetInstance_new_raw"] = raw_new
             _ORIG["TestSetInstance_new_fn"] = fn_new
@@ -872,7 +1031,7 @@ def install():
     try:
         from sims4.utils import classproperty
         cp_get = classproperty.__dict__.get("__get__")
-        if cp_get is not None:
+        if _is_vanilla_ea_attr(cp_get, classproperty, "sims4.utils", "func"):
             _ORIG["classproperty"] = classproperty
             _ORIG["classproperty_get"] = cp_get
     except Exception:
@@ -883,13 +1042,12 @@ def install():
         from interactions.base.interaction import Interaction
         _ORIG["Interaction"] = Interaction
         cf_raw = Interaction.__dict__.get("commodity_flags")
-        if cf_raw is not None:
+        if _is_vanilla_ea_attr(cf_raw, Interaction, "interactions.base.interaction", "classproperty"):
             _ORIG["Interaction_commodity_flags"] = cf_raw
         ia_raw = Interaction.__dict__.get("is_affordance_available")
-        ia_fn = ia_raw.__func__ if isinstance(ia_raw, classmethod) else ia_raw
-        if ia_raw is not None and callable(ia_fn):
+        if _is_vanilla_ea_attr(ia_raw, Interaction, "interactions.base.interaction", "classmethod"):
             _ORIG["Interaction_is_avail_raw"] = ia_raw
-            _ORIG["Interaction_is_avail_fn"] = ia_fn
+            _ORIG["Interaction_is_avail_fn"] = ia_raw.__func__
     except Exception:
         pass
 
@@ -897,7 +1055,7 @@ def install():
     try:
         from objects.definition import Definition
         hbt = Definition.__dict__.get("has_build_buy_tag")
-        if hbt is not None:
+        if _is_vanilla_ea_attr(hbt, Definition, "objects.definition", "func"):
             _ORIG["Definition"] = Definition
             _ORIG["Definition_has_bb_tag"] = hbt
     except Exception:
@@ -907,7 +1065,7 @@ def install():
     try:
         from sims4.math import LinearCurve
         lc_get = LinearCurve.__dict__.get("get")
-        if lc_get is not None:
+        if _is_vanilla_ea_attr(lc_get, LinearCurve, "sims4.math", "func"):
             _ORIG["LinearCurve"] = LinearCurve
             _ORIG["LinearCurve_get"] = lc_get
     except Exception:
@@ -917,7 +1075,7 @@ def install():
     try:
         from autonomy.autonomy_modes import _SuperInteractionAutonomy
         sad = _SuperInteractionAutonomy.__dict__.get("_satisfies_active_desire")
-        if sad is not None:
+        if _is_vanilla_ea_attr(sad, _SuperInteractionAutonomy, "autonomy.autonomy_modes", "func"):
             _ORIG["_SuperInteractionAutonomy"] = _SuperInteractionAutonomy
             _ORIG["SIA_satisfies_desire"] = sad
     except Exception:
@@ -927,7 +1085,7 @@ def install():
     try:
         from event_testing.event_manager_service import EventManagerService
         pte = EventManagerService.__dict__.get("_process_test_event")
-        if pte is not None:
+        if _is_vanilla_ea_attr(pte, EventManagerService, "event_testing.event_manager_service", "func"):
             _ORIG["EventManagerService"] = EventManagerService
             _ORIG["EMS_process_test_event"] = pte
     except Exception:
@@ -939,34 +1097,39 @@ def install():
         from interactions.base.super_interaction import SuperInteraction
         from interactions.context import InteractionContext
         _ORIG.setdefault("AffordanceObjectPair", AffordanceObjectPair)
-        if "get_next_aop_id" in AffordanceObjectPair.__dict__:
-            _ORIG["AffordanceObjectPair_get_next_aop_id"] = AffordanceObjectPair.__dict__["get_next_aop_id"]
-        if "__init__" in AffordanceObjectPair.__dict__:
-            _ORIG["AffordanceObjectPair_init"] = AffordanceObjectPair.__dict__["__init__"]
+        raw_id_gen = AffordanceObjectPair.__dict__.get("get_next_aop_id")
+        if raw_id_gen is not None and type(raw_id_gen).__name__ == "UniqueIdGenerator" and getattr(raw_id_gen, "__wrapped__", None) is None:
+            _ORIG["AffordanceObjectPair_get_next_aop_id"] = raw_id_gen
+        raw_aop_init = AffordanceObjectPair.__dict__.get("__init__")
+        if _is_vanilla_ea_attr(raw_aop_init, AffordanceObjectPair, "interactions.aop", "func"):
+            _ORIG["AffordanceObjectPair_init"] = raw_aop_init
         pi_raw = SuperInteraction.__dict__.get("potential_interactions")
-        pi_fn = pi_raw.__func__ if isinstance(pi_raw, classmethod) else pi_raw
         ga_raw = SuperInteraction.__dict__.get("generate_aop")
-        ga_fn = ga_raw.__func__ if isinstance(ga_raw, classmethod) else ga_raw
+        cr_raw = SuperInteraction.__dict__.get("_can_rally")
         src_auto = getattr(InteractionContext, "SOURCE_AUTONOMY", None)
-        if pi_raw is not None and callable(pi_fn) and src_auto is not None:
+        if _is_vanilla_ea_attr(pi_raw, SuperInteraction, "interactions.base.super_interaction", "classmethod") and src_auto is not None:
             _ORIG["SuperInteraction"] = SuperInteraction
             _ORIG["SOURCE_AUTONOMY"] = src_auto
             _ORIG["SI_potential_interactions_raw"] = pi_raw
-            _ORIG["SI_potential_interactions_fn"] = pi_fn
-            if callable(ga_fn):
-                _ORIG["SI_generate_aop_fn"] = ga_fn
+            _ORIG["SI_potential_interactions_fn"] = pi_raw.__func__
+            if _is_vanilla_ea_attr(ga_raw, SuperInteraction, "interactions.base.super_interaction", "classmethod"):
+                _ORIG["SI_generate_aop_fn"] = ga_raw.__func__
+            if _is_vanilla_ea_attr(cr_raw, SuperInteraction, "interactions.base.super_interaction", "classmethod"):
+                _ORIG["SI_can_rally_fn"] = cr_raw.__func__
+            ctx_sim_prop = InteractionContext.__dict__.get("sim")
+            if _is_vanilla_ea_attr(ctx_sim_prop, InteractionContext, "interactions.context", "property"):
+                _ORIG["InteractionContext_sim_prop"] = ctx_sim_prop
     except Exception:
         pass
 
-    # [4.0] ScriptObject.super_affordances（flexmethod 静态过滤缓存 + 三阶段 C 迭代器）
+    # [4.0] ScriptObject.super_affordances（flexmethod 静态过滤缓存 + 三阶段 C 迭代器；要求 Interaction.is_affordance_available 同样为 EA 原版）
     try:
         from objects.script_object import ScriptObject
         sa_raw = ScriptObject.__dict__.get("super_affordances")
-        sa_fn = getattr(sa_raw, "__wrapped_method__", None)
-        if sa_raw is not None and callable(sa_fn):
+        if "Interaction_is_avail_fn" in _ORIG and _is_vanilla_ea_attr(sa_raw, ScriptObject, "objects.script_object", "flexmethod"):
             _ORIG["ScriptObject"] = ScriptObject
             _ORIG["ScriptObject_super_affordances_raw"] = sa_raw
-            _ORIG["ScriptObject_super_affordances_fn"] = sa_fn
+            _ORIG["ScriptObject_super_affordances_fn"] = sa_raw.__wrapped_method__
     except Exception:
         pass
 
@@ -974,7 +1137,7 @@ def install():
     try:
         from animation.posture_manifest import PostureManifestEntry
         pme_int = PostureManifestEntry.__dict__.get("intersect")
-        if pme_int is not None and callable(pme_int):
+        if _is_vanilla_ea_attr(pme_int, PostureManifestEntry, "animation.posture_manifest", "func"):
             _ORIG["PostureManifestEntry"] = PostureManifestEntry
             _ORIG["PME_intersect"] = pme_int
     except Exception:

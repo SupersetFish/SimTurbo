@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   build-windows-x64:
     name: MSVC C++23 AVX2 + Python 3.7.9 Verification
@@ -103,7 +107,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "PE ABI / static CRT verification failed with exit code $LASTEXITCODE!" }
           Write-Output "[PE VERIFIED] Imports python37_x64.dll, zero MSVCP140/VCRUNTIME140 dynamic dependency, exports PyInit_simturbo_native_x64."
 
-      - name: Build CI test binary (python37.dll) & run full 19-suite + 19-benchmark verification
+      - name: Build CI test binary (python37.dll) & run full 41-suite + 19-benchmark verification
         env:
           SIMTURBO_NATIVE_PYD: ${{ github.workspace }}\native\build\ci_test_simturbo_native_x64.pyd
         run: |
@@ -119,6 +123,8 @@ jobs:
         run: |
           python .\tools\build.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .\tests\test_notifications.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $Tag = $env:RELEASE_TAG
           $StageDir = Join-Path $env:RUNNER_TEMP 'SimTurboStage\SimTurbo'
           if (Test-Path (Split-Path $StageDir -Parent)) { Remove-Item (Split-Path $StageDir -Parent) -Recurse -Force }
@@ -126,10 +132,13 @@ jobs:
           foreach ($f in @('simturbo_native_x64.pyd', 'SimTurbo_L1.ts4script', 'SimTurbo_Profiler.ts4script', 'SimTurbo_L1.cfg')) {
             Copy-Item -Path (Join-Path 'dist' $f) -Destination (Join-Path $StageDir $f) -Force
           }
+          $OptionalDir = Join-Path $env:RUNNER_TEMP 'SimTurboStage\Optional'
+          New-Item -ItemType Directory -Path $OptionalDir -Force | Out-Null
+          Copy-Item -LiteralPath 'dist/SimTurbo_UpdateChecker.ts4script' -Destination $OptionalDir
           $ZipName = "SimTurbo_$Tag.zip"
           $ZipPath = Join-Path 'dist' $ZipName
           if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
-          Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
+          Compress-Archive -Path @($StageDir, $OptionalDir) -DestinationPath $ZipPath -CompressionLevel Optimal
           $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
           $ShaFile = "$ZipPath.sha256"
           [IO.File]::WriteAllText($ShaFile, "$Hash  $ZipName`n", [Text.ASCIIEncoding]::new())
@@ -175,12 +184,34 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build-windows-x64.outputs.tag }}
           GH_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          ZIP_PATH="dist/SimTurbo_${RELEASE_TAG}.zip"
-          SHA_PATH="dist/SimTurbo_${RELEASE_TAG}.zip.sha256"
+          ZIP_NAME="SimTurbo_${RELEASE_TAG}.zip"
+          ZIP_PATH="dist/${ZIP_NAME}"
+          SHA_PATH="dist/${ZIP_NAME}.sha256"
+          (cd dist && sha256sum -c "${ZIP_NAME}.sha256")
+          unzip -p "$ZIP_PATH" SimTurbo/simturbo_native_x64.pyd | cmp - dist/simturbo_native_x64.pyd
+          # Publish once. A manual build may name an existing tag only at the exact tested commit.
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$ZIP_PATH" "$SHA_PATH" --repo "$GH_REPO" --clobber
-          else
-            gh release create "$RELEASE_TAG" "$ZIP_PATH" "$SHA_PATH" --repo "$GH_REPO" --title "SimTurbo ${RELEASE_TAG}" --generate-notes --latest
+            echo "::error::Release $RELEASE_TAG already exists. Use a new version."
+            exit 1
           fi
+          REF="refs/tags/$RELEASE_TAG"
+          TYPE=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" \
+            --jq ".[] | select(.ref == \"$REF\") | .object.type")
+          if [[ -z "$TYPE" ]]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="$REF" -f sha="$COMMIT_SHA" >/dev/null
+          fi
+          TAG_SHA=$(gh api "repos/$GH_REPO/commits/$REF" --jq '.sha')
+          if [[ "$TAG_SHA" != "$COMMIT_SHA" ]]; then
+            echo "::error::Tag $RELEASE_TAG does not match the tested commit."
+            exit 1
+          fi
+          REL_FLAGS=(--verify-tag --title "SimTurbo $RELEASE_TAG" --generate-notes)
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            REL_FLAGS+=(--prerelease)
+          else
+            REL_FLAGS+=(--latest)
+          fi
+          gh release create "$RELEASE_TAG" "$ZIP_PATH" "$SHA_PATH" --repo "$GH_REPO" "${REL_FLAGS[@]}"

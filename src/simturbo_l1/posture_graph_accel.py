@@ -187,17 +187,22 @@ def _extract_target_estimate_points(pg_service, target, graph_node, out_pts):
 
 
 def _get_pref_cost_fn(distance_estimator):
-    """尝试从 EA DistanceEstimator 闭包安全提取 get_preferred_object_cost，失败则返回零成本函数。"""
+    """优先直接读取 EA DistanceEstimator.get_preferred_object_cost（BarebonesCache.__call__=dict.__getitem__），缺失时再解包闭包。"""
+    direct_fn = getattr(distance_estimator, "get_preferred_object_cost", None)
+    if callable(direct_fn):
+        return direct_fn
     est_fn = getattr(distance_estimator, "estimate_location_distance", None)
     if est_fn is None:
         return None
-    _, c1 = _extract_closure_map(est_fn)
+    est_target = getattr(est_fn, "uncached_function", est_fn)
+    _, c1 = _extract_closure_map(est_target)
     if not c1:
         return None
     inv_fn = c1.get("get_inventory_distance")
     if inv_fn is None:
         return None
-    _, c2 = _extract_closure_map(inv_fn)
+    inv_target = getattr(inv_fn, "uncached_function", inv_fn)
+    _, c2 = _extract_closure_map(inv_target)
     if not c2:
         return None
     return c2.get("get_preferred_object_cost")
@@ -212,6 +217,7 @@ def _build_right_heuristic_cache(
     surface_type_object,
     constraint_cls,
     native_mod,
+    swim_at_none=None,
 ):
     sim = ctx.get("sim")
     sim_location = ctx.get("sim_location")
@@ -239,17 +245,20 @@ def _build_right_heuristic_cache(
         if bt is not None:
             dest_body_targets.add(bt)
 
-    # 仅在极少数中间扩展节点 body_target 不在 dest_body_targets 中时，懒构建一次去重目标坐标 SoA
-    lazy_dest_soa = [None, False]  # [soa, built]
+    # 按 graph_node == SWIM_AT_NONE 分 2 槽懒构建去重目标坐标 SoA：
+    # 严格兼容 EA PoolSeat（唯一区分 SWIM_AT_NONE 池内/陆地双侧 portal 坐标的对象）；常规陆地搜索仅建槽 0，零额外开销
+    lazy_dest_soa = [None, None]
+    lazy_dest_built = [False, False]
 
     def _get_dest_soa(graph_node):
-        if not lazy_dest_soa[1]:
-            lazy_dest_soa[1] = True
+        slot = 1 if (swim_at_none is not None and graph_node == swim_at_none) else 0
+        if not lazy_dest_built[slot]:
+            lazy_dest_built[slot] = True
             pts = []
             for bt in dest_body_targets:
                 _extract_target_estimate_points(pg_service, bt, graph_node, pts)
-            lazy_dest_soa[0] = _pack_points_soa(pts)
-        return lazy_dest_soa[0]
+            lazy_dest_soa[slot] = _pack_points_soa(pts)
+        return lazy_dest_soa[slot]
 
     # 一次性解析 DistanceEstimator 的 5 种语义模式（免除每节点重复检查）
     # mode 0=直达, 1=单经停点, 2=物体/世界双经停点, 3=他人背包常量, 4=容器库存(书架/冰箱等)
@@ -459,6 +468,7 @@ def _build_left_heuristic_cache(
     cost_standard,
     carry_target_key,
     native_mod,
+    swim_at_none=None,
 ):
     sim = ctx.get("sim")
     orig_destinations = ctx.get("destinations")
@@ -469,13 +479,16 @@ def _build_left_heuristic_cache(
     if orig_destinations is None or var_map is None:
         return None
 
-    # 懒构建一次左向目标点集（零目标集合 + 去重 SoA 坐标），彻底消灭每次调用遍历 destinations
-    # state = [built, short_return_base_only, zero_targets_set, dst_soa]
-    lazy_state = [False, False, set(), None]
+    # 懒构建左向目标点集（按 graph_node == SWIM_AT_NONE 分 2 槽，严格兼容 PoolSeat 池内/陆地双侧坐标）
+    # state = [meta_built, short_return_base_only, zero_targets_set, [soa_world, soa_swim], [built_world, built_swim]]
+    lazy_state = [False, False, set(), [None, None], [False, False]]
 
     def _ensure_left_targets(graph_node):
-        if lazy_state[0]:
-            return
+        slot = 1 if (swim_at_none is not None and graph_node == swim_at_none) else 0
+        if lazy_state[4][slot]:
+            return lazy_state[3][slot]
+        lazy_state[4][slot] = True
+        first_meta = not lazy_state[0]
         lazy_state[0] = True
         carry_target = var_map.get(carry_target_key) if carry_target_key is not None else None
         pts = []
@@ -489,14 +502,16 @@ def _build_left_heuristic_cache(
             for dest in orig_destinations:
                 bt = getattr(dest, "body_target", None)
                 if bt is not None:
-                    zero_targets.add(bt)
+                    if first_meta:
+                        zero_targets.add(bt)
                     if bt not in seen_targets:
                         seen_targets.add(bt)
                         _extract_target_estimate_points(pg_service, bt, graph_node, pts)
                 else:
                     st = getattr(dest, "surface_target", None)
                     if st is not None:
-                        zero_targets.add(st)
+                        if first_meta:
+                            zero_targets.add(st)
                         if st not in seen_targets:
                             seen_targets.add(st)
                             _extract_target_estimate_points(pg_service, st, graph_node, pts)
@@ -525,15 +540,18 @@ def _build_left_heuristic_cache(
                 inv = carry_target.get_inventory()
                 if inv is not None and getattr(inv, "owner", None) is not None and getattr(inv.owner, "is_sim", False):
                     lazy_state[1] = True
-                    return
+                    return None
                 if inv is not None:
                     for owner in inv.owning_objects_gen():
                         _extract_target_estimate_points(pg_service, owner, graph_node, pts)
             else:
-                zero_targets.add(carry_target)
+                if first_meta:
+                    zero_targets.add(carry_target)
                 _extract_target_estimate_points(pg_service, carry_target, graph_node, pts)
 
-        lazy_state[3] = _pack_points_soa(pts)
+        soa = _pack_points_soa(pts)
+        lazy_state[3][slot] = soa
+        return soa
 
     def _fallback_left(node):
         is_mobile_node = (mobile_node_type is not None and isinstance(node, mobile_node_type))
@@ -553,13 +571,12 @@ def _build_left_heuristic_cache(
         if is_mobile_node and getattr(bt, "is_sim", False):
             return 0.0
 
-        _ensure_left_targets(graph_node)
+        dst_soa = _ensure_left_targets(graph_node)
         if lazy_state[1]:
             return h_base
         if bt in lazy_state[2]:
             return h_base
 
-        dst_soa = lazy_state[3]
         if dst_soa is None:
             return h_base
 
@@ -605,6 +622,7 @@ def make_accelerated_heuristic(
     use_native=True,
     explicit_kind=None,
     explicit_ctx=None,
+    swim_at_none=None,
 ):
     """独立可测入口：将 EA heuristic_fn_right / heuristic_fn_left（含 Cython cyfunction）替换为严格可采纳 L2.2 启发缓存。"""
     if heuristic_fn is None:
@@ -638,6 +656,7 @@ def make_accelerated_heuristic(
             surface_type_object,
             constraint_cls,
             native_mod,
+            swim_at_none=swim_at_none,
         )
     if co_name == "heuristic_fn_left":
         return _build_left_heuristic_cache(
@@ -646,6 +665,7 @@ def make_accelerated_heuristic(
             cost_standard,
             carry_target_key,
             native_mod,
+            swim_at_none=swim_at_none,
         )
     return None
 
@@ -836,9 +856,20 @@ def install():
     orig_algos = getattr(algos, "shortest_path_gen", None)
     path_cls = getattr(algos, "Path", None)
     if orig_algos is not None and not getattr(orig_algos, "_simturbo_pg_accel", False):
+        # 若先加载第三方 Mod（含 @functools.wraps）已覆写 algos.shortest_path_gen，则优雅让权不走原生替代路径，
+        # 始终透传 orig_algos（仍可安全透传加速后的 heuristic_fn）
+        orig_algos_mod = str(getattr(orig_algos, "__module__", "") or "")
+        orig_algos_is_vanilla = (
+            getattr(orig_algos, "__wrapped__", None) is None
+            and orig_algos_mod == "algos"
+        )
+
         @functools.wraps(orig_algos)
         def _fast_algos_shortest_path_gen(sources, is_destination_fn, get_neighbors_fn, cost_fn=None, heuristic_fn=None, maximum_iterations=100000, *args, **kwargs):
             active = CONFIG.is_active("posture_graph_accel")
+            if active and sources is not None and not isinstance(sources, (dict, list, tuple, set, frozenset)):
+                # 物化一次性迭代器，防止启发式预计算耗尽 sources 后导致下游搜索拿到空起点
+                sources = tuple(sources)
             if active and _ACTIVE_PG_CTX and heuristic_fn is not None:
                 if gsi_archiver is None or not getattr(gsi_archiver, "enabled", False):
                     try:
@@ -855,20 +886,28 @@ def install():
                             use_native=True,
                             explicit_kind=kind,
                             explicit_ctx=ctx,
+                            # posture_graph.SWIM_AT_NONE 在导入期恒为 None，直到进存档调用
+                            # PostureGraphService.start() -> _cache_global_sim_default_values() 才赋值，必须动态读取
+                            swim_at_none=getattr(posture_graph, "SWIM_AT_NONE", None),
                         )
                         if fast_h is not None:
                             heuristic_fn = fast_h
                     except Exception:
                         CONFIG.record_error("posture_graph_accel")
 
-            if active and not args and not kwargs and path_cls is not None:
+            if active and orig_algos_is_vanilla and not args and not kwargs and path_cls is not None:
                 native_mod = get_native()
                 if native_mod is not None and hasattr(native_mod, "fast_shortest_path_gen"):
+                    max_iter_int = None
                     try:
                         if maximum_iterations is None or (isinstance(maximum_iterations, float) and not math.isfinite(maximum_iterations)):
                             max_iter_int = 1000000000
                         else:
                             max_iter_int = int(maximum_iterations)
+                    except Exception:
+                        CONFIG.record_error("posture_graph_accel")
+                    if max_iter_int is not None:
+                        # 拆离在 try 之外调用原生构造：用户 sources/heuristic_fn 业务异常如实传播，绝不误熔断或重跑 orig_algos
                         it = native_mod.fast_shortest_path_gen(
                             sources,
                             is_destination_fn,
@@ -880,8 +919,6 @@ def install():
                         )
                         CONFIG.record_stat("graph_astar_native_calls", 1)
                         return it
-                    except Exception:
-                        CONFIG.record_error("posture_graph_accel")
 
             return orig_algos(sources, is_destination_fn, get_neighbors_fn, cost_fn, heuristic_fn, maximum_iterations, *args, **kwargs)
 

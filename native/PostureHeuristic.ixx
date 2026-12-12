@@ -113,6 +113,19 @@ struct PostureInternedAttrs
     PyObjectPtr attrY {};
     /** @brief "z" */
     PyObjectPtr attrZ {};
+
+    /**
+     * @brief 校验全部驻留属性键均初始化成功。
+     * @returns 全部非空返回 true。
+     */
+    [[nodiscard]] constexpr auto IsReady() const noexcept -> bool
+    {
+        return attrGraphNode != nullptr && attrPrev != nullptr && attrBody != nullptr
+            && attrTarget != nullptr && attrBodyTarget != nullptr && attrSurfaceTarget != nullptr
+            && attrBodyPosture != nullptr && attrMobile != nullptr && attrGetLocationsForPosture != nullptr
+            && attrTransform != nullptr && attrTranslation != nullptr && attrRoutingSurface != nullptr
+            && attrSecondaryId != nullptr && attrX != nullptr && attrY != nullptr && attrZ != nullptr;
+    }
 };
 
 /**
@@ -434,9 +447,19 @@ public:
             PyErr_SetString(PyExc_ValueError, "viaMode must be 0, 1, or 2.");
             return -1;
         }
+        if (nodesList == nullptr || PyType_IsSubtype(nodesList->obType, &PyList_Type) == 0)
+        {
+            PyErr_SetString(PyExc_TypeError, "nodesList must be a list.");
+            return -1;
+        }
         if (outDict == nullptr || PyType_IsSubtype(outDict->obType, &PyDict_Type) == 0)
         {
             PyErr_SetString(PyExc_TypeError, "outDict must be a dict or dict subclass.");
+            return -1;
+        }
+        if (destTargetsSet != nullptr && destTargetsSet != PyNone() && !IsAnySetObject(destTargetsSet))
+        {
+            PyErr_SetString(PyExc_TypeError, "destTargetsSet must be a set, frozenset, or None.");
             return -1;
         }
 
@@ -517,8 +540,13 @@ public:
             if (hasMobileType && PyType_IsSubtype(rawNode->obType, reinterpret_cast<PyTypePtr>(mobileNodeType)) != 0)
             {
                 graphNodeRef = PyRef::Adopt(PyObject_GetAttr(rawNode, attrs.attrGraphNode));
+                if (!graphNodeRef)
+                {
+                    PyErr_Clear();
+                    continue;
+                }
                 effNodeRef = PyRef::Adopt(PyObject_GetAttr(rawNode, attrs.attrPrev));
-                if (!graphNodeRef || !effNodeRef)
+                if (!effNodeRef)
                 {
                     PyErr_Clear();
                     continue;

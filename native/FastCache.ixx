@@ -33,6 +33,17 @@ struct CacheInternedKeys
     PyObjectPtr emptyTuple {};
     /** @brief 标记字典值类型：关键字参数分隔哨兵。 */
     PyObjectPtr kwMarker {};
+
+    /**
+     * @brief 校验全部驻留键均初始化成功。
+     * @returns 全部非空返回 true。
+     */
+    [[nodiscard]] constexpr auto IsReady() const noexcept -> bool
+    {
+        return skipCache != nullptr && skipCacheOnce != nullptr && globalCacheVersion != nullptr
+            && qualifiesForClear != nullptr && allCachedFunctions != nullptr && add != nullptr
+            && emptyTuple != nullptr && kwMarker != nullptr;
+    }
 };
 
 /**
@@ -101,11 +112,28 @@ struct FastCachedObject
 };
 
 /**
- * @brief 从 kwargs 字典构造无碰撞且与关键字顺序无关的规范扁平键元组：
+ * @brief 校验关键字字典全部键均为 Python 字符串（str 或其子类，等价 CPython CALL_FUNCTION_EX 键类型校验）。
+ */
+[[nodiscard]] inline auto AreAllCacheKwKeysStrings(PyObjectPtr kwargs, PyTypePtr strType) noexcept -> bool
+{
+    PySsize pos {};
+    PyObjectPtr k {};
+    PyObjectPtr v {};
+    while (PyDict_Next(kwargs, &pos, &k, &v) != 0)
+    {
+        if (k == nullptr || (k->obType != strType && PyType_IsSubtype(k->obType, strType) == 0))
+            return false;
+    }
+    return true;
+}
+
+/**
+ * @brief 从已隔离的私有 kwargs 快照构造无碰撞且与关键字顺序无关的规范扁平键元组：
  *        (prefixObj, kwMarker, k0, v0, k1, v1, ...)。
  * @param prefixObj 主键对象（如 test 实例或 args 元组）。
- * @param kwargs 可选关键字参数字典（可为空）。
+ * @param kwargs 可选关键字参数字典快照（可为空）。
  * @returns 拥有引用的新键对象；若无 kwargs 则直接返回 prefixObj 的新增引用；失败返回空 PyRef 并已设异常。
+ * @note 推迟 PyTuple_New 至全部采集与 __lt__ 排序完成之后，确保零 <NULL> 元组槽位跨越任何 Python/GC 回调窗口。
  */
 [[nodiscard]] inline auto BuildFlatKey(PyObjectPtr prefixObj, PyObjectPtr kwargs) noexcept -> PyRef
 {
@@ -120,31 +148,29 @@ struct FastCachedObject
         return {};
     }
 
-    auto keyTuple { PyRef::Adopt(PyTuple_New(2 + kwLen * 2)) };
-    if (!keyTuple)
-        return {};
-
-    PyIncRef(prefixObj);
-    PyTuple_SetItem(keyTuple.Get(), 0, prefixObj);
-    PyIncRef(keys.kwMarker);
-    PyTuple_SetItem(keyTuple.Get(), 1, keys.kwMarker);
-
     if (kwLen == 1)
     {
         PySsize pos {};
-        PyObjectPtr k {};
-        PyObjectPtr v {};
-        if (PyDict_Next(kwargs, &pos, &k, &v) != 0)
-        {
-            PyIncRef(k);
-            PyTuple_SetItem(keyTuple.Get(), 2, k);
-            PyIncRef(v);
-            PyTuple_SetItem(keyTuple.Get(), 3, v);
-        }
+        PyObjectPtr rawK {};
+        PyObjectPtr rawV {};
+        if (PyDict_Next(kwargs, &pos, &rawK, &rawV) == 0)
+            return PyRef::Borrow(prefixObj);
+        auto kHold { PyRef::Borrow(rawK) };
+        auto vHold { PyRef::Borrow(rawV) };
+
+        auto keyTuple { PyRef::Adopt(PyTuple_New(4)) };
+        if (!keyTuple)
+            return {};
+        PyIncRef(prefixObj);
+        PyTuple_SetItem(keyTuple.Get(), 0, prefixObj);
+        PyIncRef(keys.kwMarker);
+        PyTuple_SetItem(keyTuple.Get(), 1, keys.kwMarker);
+        PyTuple_SetItem(keyTuple.Get(), 2, kHold.Release());
+        PyTuple_SetItem(keyTuple.Get(), 3, vHold.Release());
         return keyTuple;
     }
 
-    using KvPair = std::pair<PyObjectPtr, PyObjectPtr>;
+    using KvPair = std::pair<PyRef, PyRef>;
     constexpr PySsize stackCap { 16 };
     KvPair stackPairs[stackCap] {};
     std::unique_ptr<KvPair[]> heapPairs {};
@@ -166,33 +192,42 @@ struct FastCachedObject
     PyObjectPtr k {};
     PyObjectPtr v {};
     while (PyDict_Next(kwargs, &pos, &k, &v) != 0 && count < kwLen)
-        pairs[count++] = { k, v };
+        pairs[count++] = { PyRef::Borrow(k), PyRef::Borrow(v) };
 
-    // 按关键字键名进行稳定插入排序，彻底消除 kwargs 传入顺序导致的重复缓存与未命中
+    if (count == 0)
+        return PyRef::Borrow(prefixObj);
+
+    // 按关键字键名进行稳定插入排序（尚未分配结果元组，彻底免疫 __lt__/GC 窗口暴露 <NULL> 元组）
     for (PySsize i { 1 }; i < count; ++i)
     {
-        const auto cur { pairs[i] };
+        auto cur { std::move(pairs[i]) };
         PySsize j { i - 1 };
         while (j >= 0)
         {
-            const auto lt { PyObject_RichCompareBool(cur.first, pairs[j].first, pyLt) };
+            const auto lt { PyObject_RichCompareBool(cur.first.Get(), pairs[j].first.Get(), pyLt) };
             if (lt < 0)
                 return {};
             if (lt == 0)
                 break;
-            pairs[j + 1] = pairs[j];
+            pairs[j + 1] = std::move(pairs[j]);
             --j;
         }
-        pairs[j + 1] = cur;
+        pairs[j + 1] = std::move(cur);
     }
+
+    auto keyTuple { PyRef::Adopt(PyTuple_New(2 + count * 2)) };
+    if (!keyTuple)
+        return {};
+    PyIncRef(prefixObj);
+    PyTuple_SetItem(keyTuple.Get(), 0, prefixObj);
+    PyIncRef(keys.kwMarker);
+    PyTuple_SetItem(keyTuple.Get(), 1, keys.kwMarker);
 
     PySsize slot { 2 };
     for (PySsize i {}; i < count; ++i)
     {
-        PyIncRef(pairs[i].first);
-        PyTuple_SetItem(keyTuple.Get(), slot++, pairs[i].first);
-        PyIncRef(pairs[i].second);
-        PyTuple_SetItem(keyTuple.Get(), slot++, pairs[i].second);
+        PyTuple_SetItem(keyTuple.Get(), slot++, pairs[i].first.Release());
+        PyTuple_SetItem(keyTuple.Get(), slot++, pairs[i].second.Release());
     }
     return keyTuple;
 }
@@ -208,7 +243,8 @@ struct FastCachedObject
     auto* val { PyDict_GetItemWithError(dict, key) };
     if (val == nullptr)
         return PyErr_Occurred() != nullptr ? -1 : 0;
-    return PyObject_IsTrue(val);
+    auto valHold { PyRef::Borrow(val) };
+    return PyObject_IsTrue(valHold.Get());
 }
 
 /**
@@ -229,7 +265,8 @@ struct FastCachedObject
         }
         return 0;
     }
-    const auto ver { PyLong_AsLongLong(val) };
+    auto valHold { PyRef::Borrow(val) };
+    const auto ver { PyLong_AsLongLong(valHold.Get()) };
     if (ver == -1 && PyErr_Occurred() != nullptr)
     {
         PyErr_Clear();
@@ -249,7 +286,8 @@ inline auto RegisterInAllCachedFunctions(PyObjectPtr self, PyObjectPtr cachesDic
     auto* allSet { PyDict_GetItem(cachesDict, keys.allCachedFunctions) };
     if (allSet == nullptr)
         return;
-    auto addMethod { PyRef::Adopt(PyObject_GetAttr(allSet, keys.add)) };
+    auto allSetHold { PyRef::Borrow(allSet) };
+    auto addMethod { PyRef::Adopt(PyObject_GetAttr(allSetHold.Get(), keys.add)) };
     if (!addMethod)
     {
         PyErr_Clear();
@@ -268,16 +306,39 @@ inline auto RegisterInAllCachedFunctions(PyObjectPtr self, PyObjectPtr cachesDic
         PyErr_Clear();
 }
 
-/** @brief FastCachedTest 析构函数。 */
-inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
+/** @brief FastCachedTest 循环 GC 遍历槽。 */
+[[nodiscard]] inline auto FastCachedTestTraverse(
+    PyObjectPtr rawSelf,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
-    if (self->weakrefList != nullptr)
-        PyObject_ClearWeakRefs(rawSelf);
+    if (const auto r { PyVisit(self->origFn, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->cachesDict, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->cacheDict, visit, arg) }; r != 0) return r;
+    return 0;
+}
+
+/** @brief FastCachedTest 循环 GC 清理槽。 */
+[[nodiscard]] inline auto FastCachedTestClear(PyObjectPtr rawSelf) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
     PyClear(self->origFn);
     PyClear(self->cachesDict);
     PyClear(self->cacheDict);
-    PyObject_Free(rawSelf);
+    return 0;
+}
+
+/** @brief FastCachedTest 析构函数（遵循 CPython 循环 GC 销毁顺序）。 */
+inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
+{
+    auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
+    PyObject_GC_UnTrack(rawSelf);
+    if (self->weakrefList != nullptr)
+        PyObject_ClearWeakRefs(rawSelf);
+    static_cast<void>(FastCachedTestClear(rawSelf));
+    PyObject_GC_Del(rawSelf);
 }
 
 /** @brief FastCachedTest 描述符绑定协议（确保挂在类属性上时自动绑定 self）。 */
@@ -295,16 +356,36 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
 [[nodiscard]] inline auto FastCachedTestCall(PyObjectPtr rawSelf, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
+    if (self->origFn == nullptr || self->cachesDict == nullptr || self->cacheDict == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastCachedTest has been cleared by GC.");
+        return nullptr;
+    }
     auto& keys { GetInternedKeys() };
+
+    // 先拷贝私有 kwargs 快照再校验非字符串键（杜绝 PyDict_Copy GC 竞态注入且先于任何 skip_cache/skip_cache_once 副作用）
+    PyRef kwSnap {};
+    if (kwargs != nullptr && PyDict_Size(kwargs) > 0)
+    {
+        kwSnap = PyRef::Adopt(PyDict_Copy(kwargs));
+        if (!kwSnap)
+            return nullptr;
+        if (!AreAllCacheKwKeysStrings(kwSnap.Get(), keys.skipCache->obType))
+        {
+            PyErr_SetString(PyExc_TypeError, "keywords must be strings");
+            return nullptr;
+        }
+    }
+    auto* kwPtr { (kwSnap && PyDict_Size(kwSnap.Get()) > 0) ? kwSnap.Get() : nullptr };
 
     const auto skipFlag { ReadBoolFlag(self->cachesDict, keys.skipCache) };
     if (skipFlag < 0)
         return nullptr;
     if (skipFlag != 0)
-        return PyObject_Call(self->origFn, args, kwargs);
+        return PyObject_Call(self->origFn, args, kwPtr);
 
     if (PyTuple_Size(args) < 1)
-        return PyObject_Call(self->origFn, args, kwargs);
+        return PyObject_Call(self->origFn, args, kwPtr);
 
     auto* testObj { PyTuple_GetItem(args, 0) };
     const auto gv { ReadGlobalVersion(self->cachesDict, keys.globalCacheVersion) };
@@ -350,7 +431,8 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
         }
     }
 
-    auto keyRef { (PyTuple_Size(args) == 1) ? BuildFlatKey(testObj, kwargs) : BuildFlatKey(args, kwargs) };
+    // 统一以位置参数元组 args + 私有 kwargs 快照建键，杜绝键碰撞与回调字典变异毒害
+    auto keyRef { BuildFlatKey(args, kwPtr) };
     if (!keyRef)
         return nullptr;
 
@@ -366,12 +448,12 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
         if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
         {
             PyErr_Clear();
-            return PyObject_Call(self->origFn, args, kwargs);
+            return PyObject_Call(self->origFn, args, kwPtr);
         }
         return nullptr;
     }
 
-    auto computed { PyRef::Adopt(PyObject_Call(self->origFn, args, kwargs)) };
+    auto computed { PyRef::Adopt(PyObject_Call(self->origFn, args, kwPtr)) };
     if (!computed)
         return nullptr;
 
@@ -390,6 +472,8 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
 [[nodiscard]] inline auto FastCachedTestGetCache(PyObjectPtr rawSelf, RawPtr<void>) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
+    if (self->cacheDict == nullptr)
+        return ReturnPyNone();
     PyIncRef(self->cacheDict);
     return self->cacheDict;
 }
@@ -421,6 +505,8 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
 [[nodiscard]] inline auto FastCachedTestGetWrapped(PyObjectPtr rawSelf, RawPtr<void>) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
+    if (self->origFn == nullptr)
+        return ReturnPyNone();
     PyIncRef(self->origFn);
     return self->origFn;
 }
@@ -453,8 +539,10 @@ inline PyGetSetDef fastCachedTestGetSet[] {
         .tpItemsize = 0,
         .tpDealloc = &FastCachedTestDealloc,
         .tpCall = &FastCachedTestCall,
-        .tpFlags = tpFlagsDefault,
+        .tpFlags = tpFlagsDefaultGc,
         .tpDoc = "BBXY C++23 native zero-exception @cached_test callable descriptor.",
+        .tpTraverse = &FastCachedTestTraverse,
+        .tpClear = &FastCachedTestClear,
         .tpWeaklistoffset = static_cast<PySsize>(offsetof(FastCachedTestObject, weakrefList)),
         .tpGetset = fastCachedTestGetSet,
         .tpDescrGet = &FastCachedTestDescrGet
@@ -462,30 +550,74 @@ inline PyGetSetDef fastCachedTestGetSet[] {
     return &typeObj;
 }
 
-/** @brief FastCached（普通 @cached）析构函数。 */
-inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
+/** @brief FastCached 循环 GC 遍历槽。 */
+[[nodiscard]] inline auto FastCachedTraverse(
+    PyObjectPtr rawSelf,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
-    if (self->weakrefList != nullptr)
-        PyObject_ClearWeakRefs(rawSelf);
+    if (const auto r { PyVisit(self->origFn, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->cachesDict, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->cacheDict, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->keyFn, visit, arg) }; r != 0) return r;
+    return 0;
+}
+
+/** @brief FastCached 循环 GC 清理槽。 */
+[[nodiscard]] inline auto FastCachedClear(PyObjectPtr rawSelf) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
     PyClear(self->origFn);
     PyClear(self->cachesDict);
     PyClear(self->cacheDict);
     PyClear(self->keyFn);
-    PyObject_Free(rawSelf);
+    return 0;
+}
+
+/** @brief FastCached（普通 @cached）析构函数（遵循 CPython 循环 GC 销毁顺序）。 */
+inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
+{
+    auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
+    PyObject_GC_UnTrack(rawSelf);
+    if (self->weakrefList != nullptr)
+        PyObject_ClearWeakRefs(rawSelf);
+    static_cast<void>(FastCachedClear(rawSelf));
+    PyObject_GC_Del(rawSelf);
 }
 
 /** @brief FastCached 热路径调用入口（对应 EA caches.py:133 普通 @cached）。 */
 [[nodiscard]] inline auto FastCachedCall(PyObjectPtr rawSelf, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
+    if (self->origFn == nullptr || self->cachesDict == nullptr || self->cacheDict == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastCached has been cleared by GC.");
+        return nullptr;
+    }
     auto& keys { GetInternedKeys() };
+
+    // 先拷贝私有 kwargs 快照再校验非字符串键（杜绝 PyDict_Copy GC 竞态注入且先于任何 skip_cache/版本清理副作用）
+    PyRef kwSnap {};
+    if (kwargs != nullptr && PyDict_Size(kwargs) > 0)
+    {
+        kwSnap = PyRef::Adopt(PyDict_Copy(kwargs));
+        if (!kwSnap)
+            return nullptr;
+        if (!AreAllCacheKwKeysStrings(kwSnap.Get(), keys.skipCache->obType))
+        {
+            PyErr_SetString(PyExc_TypeError, "keywords must be strings");
+            return nullptr;
+        }
+    }
+    auto* kwPtr { (kwSnap && PyDict_Size(kwSnap.Get()) > 0) ? kwSnap.Get() : nullptr };
 
     const auto skipFlag { ReadBoolFlag(self->cachesDict, keys.skipCache) };
     if (skipFlag < 0)
         return nullptr;
     if (skipFlag != 0)
-        return PyObject_Call(self->origFn, args, kwargs);
+        return PyObject_Call(self->origFn, args, kwPtr);
 
     const auto gv { ReadGlobalVersion(self->cachesDict, keys.globalCacheVersion) };
     if (gv != self->cacheVersion)
@@ -496,8 +628,8 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
 
     auto keyRef {
         (self->keyFn != nullptr)
-            ? PyRef::Adopt(PyObject_Call(self->keyFn, args, kwargs))
-            : BuildFlatKey(args, kwargs)
+            ? PyRef::Adopt(PyObject_Call(self->keyFn, args, kwPtr))
+            : BuildFlatKey(args, kwPtr)
     };
     if (!keyRef)
         return nullptr;
@@ -513,12 +645,12 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
         if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
         {
             PyErr_Clear();
-            return PyObject_Call(self->origFn, args, kwargs);
+            return PyObject_Call(self->origFn, args, kwPtr);
         }
         return nullptr;
     }
 
-    auto computed { PyRef::Adopt(PyObject_Call(self->origFn, args, kwargs)) };
+    auto computed { PyRef::Adopt(PyObject_Call(self->origFn, args, kwPtr)) };
     if (!computed)
         return nullptr;
 
@@ -539,7 +671,9 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
             PyObjectPtr oldestVal {};
             if (PyDict_Next(self->cacheDict, &pos, &oldestKey, &oldestVal) == 0)
                 break;
-            if (PyDict_DelItem(self->cacheDict, oldestKey) != 0)
+            // 保活借用键引用，防止 PyDict_DelItem 内部 __hash__/__eq__ 或析构导致 UAF
+            auto oldestKeyHold { PyRef::Borrow(oldestKey) };
+            if (PyDict_DelItem(self->cacheDict, oldestKeyHold.Get()) != 0)
             {
                 PyErr_Clear();
                 break;
@@ -554,6 +688,8 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
 [[nodiscard]] inline auto FastCachedGetCache(PyObjectPtr rawSelf, RawPtr<void>) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
+    if (self->cacheDict == nullptr)
+        return ReturnPyNone();
     PyIncRef(self->cacheDict);
     return self->cacheDict;
 }
@@ -585,6 +721,8 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
 [[nodiscard]] inline auto FastCachedGetWrapped(PyObjectPtr rawSelf, RawPtr<void>) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
+    if (self->origFn == nullptr)
+        return ReturnPyNone();
     PyIncRef(self->origFn);
     return self->origFn;
 }
@@ -618,8 +756,10 @@ inline PyGetSetDef fastCachedGetSet[] {
         .tpItemsize = 0,
         .tpDealloc = &FastCachedDealloc,
         .tpCall = &FastCachedCall,
-        .tpFlags = tpFlagsDefault,
+        .tpFlags = tpFlagsDefaultGc,
         .tpDoc = "BBXY C++23 native zero-exception @cached callable descriptor.",
+        .tpTraverse = &FastCachedTraverse,
+        .tpClear = &FastCachedClear,
         .tpWeaklistoffset = static_cast<PySsize>(offsetof(FastCachedObject, weakrefList)),
         .tpGetset = fastCachedGetSet,
         .tpDescrGet = &FastCachedTestDescrGet
@@ -645,6 +785,11 @@ inline PyGetSetDef fastCachedGetSet[] {
         cachesDictRef = PyRef::Adopt(PyObject_GetAttr(cachesMod, dictAttrName.Get()));
         if (!cachesDictRef)
             return nullptr;
+    }
+    if (PyType_IsSubtype(cachesDictRef.Get()->obType, &PyDict_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "cachesMod.__dict__ must be a dict.");
+        return nullptr;
     }
 
     auto cacheDictRef { PyRef::Adopt(PyDict_New()) };
@@ -692,6 +837,11 @@ inline PyGetSetDef fastCachedGetSet[] {
         cachesDictRef = PyRef::Adopt(PyObject_GetAttr(cachesMod, dictAttrName.Get()));
         if (!cachesDictRef)
             return nullptr;
+    }
+    if (PyType_IsSubtype(cachesDictRef.Get()->obType, &PyDict_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "cachesMod.__dict__ must be a dict.");
+        return nullptr;
     }
 
     auto cacheDictRef { PyRef::Adopt(PyDict_New()) };

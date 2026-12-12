@@ -12,6 +12,7 @@ Hook 点: BroadcasterService._update (与 SFU v3 零冲突)
 import array
 import functools
 import math
+import sys
 
 from simturbo_l1.config import CONFIG
 from simturbo_l1.native_bridge import get_native
@@ -90,7 +91,6 @@ def _run_native_broadcaster_pass(service, current_broadcasters, valid_bcs, nativ
     objs = list(service._get_all_objects_gen())
     obj_n = len(objs)
     bc_n = len(valid_bcs)
-    obj_cache = getattr(service, "_object_cache", None)
 
     if obj_n == 0:
         for bc in current_broadcasters:
@@ -164,10 +164,12 @@ def _run_native_broadcaster_pass(service, current_broadcasters, valid_bcs, nativ
             else:
                 affected_flags[oi] = 1
 
-    if obj_cache is not None:
+    # 实时读取 _object_cache（EA 在 _get_all_objects_gen() 内惰性创建 _object_cache）
+    cur_cache = getattr(service, "_object_cache", None)
+    if cur_cache is not None:
         for i in range(obj_n):
             if not affected_flags[i]:
-                obj_cache.discard(objs[i])
+                cur_cache.discard(objs[i])
 
     for bc in current_broadcasters:
         bc.on_processed()
@@ -203,7 +205,6 @@ def fast_broadcaster_update(service, use_native=True):
             if allow_objs:
                 obj_entries.append(entry)
 
-        obj_cache = getattr(service, "_object_cache", None)
         native_mod = get_native() if use_native else None
         native_done = False
 
@@ -219,8 +220,9 @@ def fast_broadcaster_update(service, use_native=True):
                 for obj in service._get_all_objects_gen():
                     entries = sim_entries if getattr(obj, "is_sim", False) else obj_entries
                     if not entries:
-                        if obj_cache is not None:
-                            obj_cache.discard(obj)
+                        cur_cache = getattr(service, "_object_cache", None)
+                        if cur_cache is not None:
+                            cur_cache.discard(obj)
                         continue
 
                     object_transform = None
@@ -255,12 +257,17 @@ def fast_broadcaster_update(service, use_native=True):
                                 break
                             is_affected = True
 
-                    if not is_affected and obj_cache is not None:
-                        obj_cache.discard(obj)
+                    if not is_affected:
+                        cur_cache = getattr(service, "_object_cache", None)
+                        if cur_cache is not None:
+                            cur_cache.discard(obj)
             else:
-                if obj_cache is not None:
-                    for obj in list(service._get_all_objects_gen()):
-                        obj_cache.discard(obj)
+                # 先遍历 _get_all_objects_gen()（兼容冷启动惰性创建 _object_cache），再实时清理未被影响的物体
+                all_objs = list(service._get_all_objects_gen())
+                cur_cache = getattr(service, "_object_cache", None)
+                if cur_cache is not None:
+                    for obj in all_objs:
+                        cur_cache.discard(obj)
 
             for bc in current_broadcasters:
                 bc.on_processed()
@@ -281,8 +288,30 @@ def install():
 
     from broadcasters.broadcaster_service import BroadcasterService
 
-    orig = BroadcasterService._update
+    cur_fn = BroadcasterService._update
+    if getattr(cur_fn, "_simturbo_l1_bc", False):
+        return
+
+    # 兼容 L0 Profiler 与 L1 任意加载顺序：仅当最外层严格是本模组 Profiler 计时包装器时才解包重排，
+    # 绝不解包中间夹有第三方 @functools.wraps Mod 的钩子链
+    prof_hooks = sys.modules.get("simturbo_profiler.hooks")
+    our_prof_wrapper = getattr(prof_hooks, "_OUR_BROADCASTER_UPDATE_WRAPPER", None) if prof_hooks is not None else None
+    prof_was_outer = (our_prof_wrapper is not None and cur_fn is our_prof_wrapper)
+    orig = getattr(cur_fn, "_simturbo_prof_orig", cur_fn) if prof_was_outer else cur_fn
     if getattr(orig, "_simturbo_l1_bc", False):
+        return
+
+    # 若先加载的第三方 Mod（含使用 @functools.wraps 拷贝 __module__ 的包装器）已修改 BroadcasterService._update
+    #（EA 原版无 __wrapped__），优雅让权不覆盖，避免 fast_broadcaster_update 静默绕过第三方钩子
+    orig_mod = str(getattr(orig, "__module__", "") or "")
+    owner_mod = str(getattr(BroadcasterService, "__module__", "") or "")
+    allowed_mods = {"broadcasters.broadcaster_service"}
+    if owner_mod:
+        allowed_mods.add(owner_mod)
+    if (
+        getattr(orig, "__wrapped__", None) is not None
+        or (orig_mod and orig_mod not in allowed_mods and not orig_mod.startswith("simturbo_"))
+    ):
         return
 
     @functools.wraps(orig)
@@ -294,4 +323,15 @@ def install():
 
     _wrapped_broadcaster_update._simturbo_l1_bc = True
     _wrapped_broadcaster_update._simturbo_l1_orig = orig
+
+    if prof_was_outer:
+        wrap_factory = getattr(prof_hooks, "_wrap_broadcaster_update", None) if prof_hooks is not None else None
+        if callable(wrap_factory):
+            rewrapped = wrap_factory(_wrapped_broadcaster_update)
+            rewrapped._simturbo_prof_wrapped = True
+            rewrapped._simturbo_prof_orig = _wrapped_broadcaster_update
+            prof_hooks._OUR_BROADCASTER_UPDATE_WRAPPER = rewrapped
+            BroadcasterService._update = rewrapped
+            return
+
     BroadcasterService._update = _wrapped_broadcaster_update

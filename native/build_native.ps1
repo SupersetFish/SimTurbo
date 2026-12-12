@@ -51,6 +51,12 @@ EXPORTS
     PyLong_Type DATA
     PySet_Type DATA
     PyFrozenSet_Type DATA
+    PyClassMethod_Type DATA
+    PyMethod_Type DATA
+    PyMemberDescr_Type DATA
+    PyGetSetDescr_Type DATA
+    PyProperty_Type DATA
+    _PyWeakref_RefType DATA
     _Py_Dealloc
     PyModule_Create2
     PyType_Ready
@@ -66,6 +72,7 @@ EXPORTS
     PyEval_SaveThread
     PyEval_RestoreThread
     PyDict_New
+    PyDict_Copy
     PyDict_GetItem
     PyDict_GetItemWithError
     PyDict_GetItemString
@@ -99,6 +106,9 @@ EXPORTS
     PyObject_GetAttr
     PyObject_SetAttr
     PyObject_HasAttr
+    PyObject_GetItem
+    _PyObject_GetDictPtr
+    _PyType_Lookup
     PyObject_IsTrue
     PyObject_Length
     PyObject_GetIter
@@ -108,6 +118,7 @@ EXPORTS
     PySet_Add
     PySet_Size
     PySet_Contains
+    _PySet_NextEntry
     PySequence_Contains
     PyNumber_Add
     PyObject_IsInstance
@@ -176,7 +187,7 @@ cl /nologo /std:c++latest /O2 /Oi /Ot /MT /EHsc /utf-8 /W4 /WX /c /interface /TP
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++latest /O2 /Oi /Ot /MT /EHsc /utf-8 /W4 /WX /c /TP /reference BBXY.SimTurbo.CPythonAbi=CPythonAbi.ifc /reference BBXY.SimTurbo.SpatialKernel=SpatialKernel.ifc /reference BBXY.SimTurbo.FastCache=FastCache.ifc /reference BBXY.SimTurbo.LotSpatialRegistry=LotSpatialRegistry.ifc /reference BBXY.SimTurbo.PostureHeuristic=PostureHeuristic.ifc /reference BBXY.SimTurbo.FastDispatch=FastDispatch.ifc /reference BBXY.SimTurbo.FastGraphSearch=FastGraphSearch.ifc /reference BBXY.SimTurbo.FastEvalKernel=FastEvalKernel.ifc /reference BBXY.SimTurbo.FastAopPipeline=FastAopPipeline.ifc /reference BBXY.SimTurbo.TimelineEngine=TimelineEngine.ifc "$NativeDir\ModuleEntry.cpp" /FoModuleEntry.obj
 if errorlevel 1 exit /b 1
-link /NOLOGO /DLL /OPT:REF /OPT:ICF /IMPLIB:"$BuildDir\simturbo_native_x64.lib" /OUT:"$OutPyd" CPythonAbi.obj SpatialKernel.obj FastCache.obj LotSpatialRegistry.obj PostureHeuristic.obj FastDispatch.obj FastGraphSearch.obj FastEvalKernel.obj FastAopPipeline.obj TimelineEngine.obj ModuleEntry.obj "$LibPath" kernel32.lib
+link /NOLOGO /DLL /OPT:REF /OPT:ICF /IMPLIB:"$BuildDir\simturbo_native_x64.lib" /OUT:"$OutPyd" CPythonAbi.obj ModuleEntry.obj FastCache.obj LotSpatialRegistry.obj FastDispatch.obj FastGraphSearch.obj FastEvalKernel.obj FastAopPipeline.obj TimelineEngine.obj SpatialKernel.obj PostureHeuristic.obj "$LibPath" kernel32.lib
 if errorlevel 1 exit /b 1
 "@
 [IO.File]::WriteAllText($CmdBat, $BatBody, [Text.UTF8Encoding]::new($false))

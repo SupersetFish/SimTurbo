@@ -8,175 +8,158 @@ SimTurbo v1.0.1 (C++23 Native) - 游戏内控制台热切换与诊断命令
   simturbo.l1 off              热关闭并无损还原全部原版实现（切回 BASELINE 对比）
   simturbo.l1 save_on|save_off 持久化开关到 SimTurbo_L1.cfg
   simturbo.mod <模块> on|off   单独开关子模块
+  simturbo.compat              查看本地兼容性检查报告
+  simturbo.updates             查看可选更新通知状态（on/off/check/skip/unskip）
   simturbo.topk <数量>         实时调整同款家具保留数量 (1-12)
 """
 import sims4.commands
 
-from simturbo_l1 import autonomy_pruner, cache_accel, hotpath_accel, ini_cache, posture_accel, timeline_engine
+from simturbo_l1 import __version__, autonomy_pruner, cache_accel, hotpath_accel, ini_cache, posture_accel, timeline_engine
 from simturbo_l1.config import ALL_MODULE_NAMES, CONFIG
 from simturbo_l1.native_bridge import get_native_status
+from simturbo_l1.strings import TEXT, tr
 
 
-_LOCALE_TEXT = {
-    "en": {
-        "diag_clean": "  No zero-progress timeline livelocks detected in this session (all modules and native scheduling healthy).",
-        "diag_header": "  Recent interventions (newest first, up to 16 entries):",
-        "diag_row": "  #{:02d} [{}] {:.0f}s ago | mod={} | elem={} | ticks={} ({:.1f}ms) | {}",
-        "l1_on": "[SimTurbo] Enabled (mode={}, patched {} test classes + {} cached funcs{}).",
-        "l1_on_prof": ", profiler -> {}",
-        "l1_off": "[SimTurbo] Disabled and restored stock implementations.{}",
-        "l1_off_prof": " Profiler switched to BASELINE.",
-        "mod_unknown": "[SimTurbo] Unknown module '{}'. Available: {}",
-        "mod_usage": "[SimTurbo] Usage: simturbo.mod {} on|off",
-        "mod_set": "[SimTurbo] Module {} -> {} (master={}).",
-        "topk_set": "[SimTurbo] Top-K identical object retention set to: NPC={} / Player={}.",
-    },
-    "zh-cn": {
-        "diag_clean": "  当前会话未检测到任何时间轴零推进活锁（全部模组与原生调度运行正常）。",
-        "diag_header": "  最近熔断记录（按时间倒序，最多保留 16 条）：",
-        "diag_row": "  #{:02d} [{}] {:.0f}s前 | mod={} | elem={} | ticks={} ({:.1f}ms) | {}",
-        "l1_on": "[SimTurbo] 已热启用（模式={}, 已升级 {} 测试类 + {} 缓存函数{}）。",
-        "l1_on_prof": "，Profiler 已切换至 {}",
-        "l1_off": "[SimTurbo] 已热关闭并无损还原原版实现。{}",
-        "l1_off_prof": " Profiler 已切换回 BASELINE。",
-        "mod_unknown": "[SimTurbo] 未知模块 '{}'，可选: {}",
-        "mod_usage": "[SimTurbo] 用法: simturbo.mod {} on|off",
-        "mod_set": "[SimTurbo] 子模块 {} -> {}（总开关: {}）。",
-        "topk_set": "[SimTurbo] 同款家具保留数量已设为: NPC={} / Player={}。",
-    },
-    "zh-tw": {
-        "diag_clean": "  目前工作階段未偵測到任何時間軸零推進活鎖（所有模組與原生排程運作正常）。",
-        "diag_header": "  最近熔斷紀錄（依時間倒序，最多保留 16 筆）：",
-        "diag_row": "  #{:02d} [{}] {:.0f}秒前 | mod={} | elem={} | ticks={} ({:.1f}ms) | {}",
-        "l1_on": "[SimTurbo] 已熱啟用（模式={}, 已升級 {} 測試類別 + {} 快取函式{}）。",
-        "l1_on_prof": "，Profiler 已切換至 {}",
-        "l1_off": "[SimTurbo] 已熱關閉並無損還原原版實作。{}",
-        "l1_off_prof": " Profiler 已切換回 BASELINE。",
-        "mod_unknown": "[SimTurbo] 未知模組 '{}'，可用項目: {}",
-        "mod_usage": "[SimTurbo] 用法: simturbo.mod {} on|off",
-        "mod_set": "[SimTurbo] 子模組 {} -> {}（總開關: {}）。",
-        "topk_set": "[SimTurbo] 同款家具保留數量已設為: NPC={} / Player={}。",
-    },
-    "ja": {
-        "diag_clean": "  このセッションではゼロ進行ライブロックは検出されていません（すべて正常稼働中）。",
-        "diag_header": "  最近の介入履歴（新しい順、最大 16 件）：",
-        "diag_row": "  #{:02d} [{}] {:.0f}秒前 | mod={} | elem={} | ticks={} ({:.1f}ms) | {}",
-        "l1_on": "[SimTurbo] 有効化しました（mode={}, テストクラス {} + キャッシュ関数 {}{}）。",
-        "l1_on_prof": "、Profiler -> {}",
-        "l1_off": "[SimTurbo] 無効化し、標準実装へ無損失で復元しました。{}",
-        "l1_off_prof": " Profiler -> BASELINE。",
-        "mod_unknown": "[SimTurbo] 不明なモジュール '{}'。指定可能: {}",
-        "mod_usage": "[SimTurbo] 使用法: simturbo.mod {} on|off",
-        "mod_set": "[SimTurbo] モジュール {} -> {}（master={}）。",
-        "topk_set": "[SimTurbo] 同一オブジェクト保持数 (Top-K): NPC={} / Player={}。",
-    },
-    "ko": {
-        "diag_clean": "  현재 세션에서 타임라인 무진행 라이브락이 감지되지 않았습니다 (정상 작동 중).",
-        "diag_header": "  최근 개입 기록 (최신순, 최대 16건):",
-        "diag_row": "  #{:02d} [{}] {:.0f}초 전 | mod={} | elem={} | ticks={} ({:.1f}ms) | {}",
-        "l1_on": "[SimTurbo] 활성화됨 (mode={}, 테스트 클래스 {} + 캐시 함수 {}{}).",
-        "l1_on_prof": ", Profiler -> {}",
-        "l1_off": "[SimTurbo] 비활성화 및 순정 구현 복원 완료.{}",
-        "l1_off_prof": " Profiler -> BASELINE.",
-        "mod_unknown": "[SimTurbo] 알 수 없는 모듈 '{}'. 사용 가능: {}",
-        "mod_usage": "[SimTurbo] 사용법: simturbo.mod {} on|off",
-        "mod_set": "[SimTurbo] 모듈 {} -> {} (master={}).",
-        "topk_set": "[SimTurbo] 동일 가구 Top-K 유지 수 설정: NPC={} / Player={}.",
-    },
-}
+def _state(enabled):
+    return tr("on" if enabled else "off")
 
 
-def _get_msg(key):
-    lang = "en"
-    try:
-        import services
-        raw = str(services.get_locale() or "").strip().lower().replace("_", "-")
-        if raw.startswith("zh-tw") or raw.startswith("zh-hk") or raw.startswith("zh-hant"):
-            lang = "zh-tw"
-        elif raw.startswith("zh"):
-            lang = "zh-cn"
-        elif raw.startswith("ja"):
-            lang = "ja"
-        elif raw.startswith("ko"):
-            lang = "ko"
-    except Exception:
-        pass
-    return _LOCALE_TEXT.get(lang, _LOCALE_TEXT["en"])[key]
+def _module(name, coexist):
+    if name in CONFIG.compat_blocked:
+        return tr("blocked")
+    if name in CONFIG.tripped_modules:
+        return tr("tripped")
+    if not getattr(CONFIG, name):
+        return tr("off")
+    if not CONFIG.enabled:
+        return tr("masteroff")
+    other = dict(zip(("pacing_controller", "timeline_guard"), coexist)).get(name)
+    if other is not None:
+        return tr("coexist", tr("another") if other == "EXTERNAL" else other)
+    if name == "native_l2" and not get_native_status().startswith("LOADED"):
+        return tr("failed")
+    return tr("on")
 
 
-def _format_module_status(mod_name, coexist_pacing, coexist_wd):
-    state = "ON" if getattr(CONFIG, mod_name) else "OFF"
-    if mod_name in CONFIG.tripped_modules:
-        tag = "TRIPPED"
-    elif mod_name == "pacing_controller" and coexist_pacing is not None:
-        tag = "COEXIST({})".format(coexist_pacing)
-    elif mod_name == "timeline_guard" and coexist_wd is not None:
-        tag = "COEXIST({})".format(coexist_wd)
-    else:
-        tag = "OK"
-    return "{}={}({})".format(mod_name, state, tag)
+def _compat_line():
+    data = CONFIG.compat_report
+    if not data or "error" in data:
+        return tr("missing")
+    state = tr("cached" if CONFIG.compat_cached else "full")
+    if data.get("passed") == 0 and data.get("disabled"):
+        state = tr("missing")
+    return tr("passed", data.get("passed", 0)) + "  ·  " + state
+
+
+def _engine():
+    if not CONFIG.enabled:
+        return tr("off")
+    if CONFIG.compat_blocked.issuperset(ALL_MODULE_NAMES):
+        return tr("blocked")
+    if get_native_status().startswith("LOADED"):
+        return tr("native")
+    return tr("fallback") + "  ·  " + _module("native_l2", (None, None))
+
+
+def _phase(phase):
+    key = {"BASELINE": "baseline", "L1_ON": "local", "L1_L2_ON": "native"}.get(phase)
+    return tr(key) if key else phase
+
+
+@sims4.commands.Command("simturbo.help", command_type=sims4.commands.CommandType.Live)
+def cmd_help(_connection=None):
+    out = sims4.commands.CheatOutput(_connection)
+    out("[SimTurbo v{}]  {}".format(__version__, tr("help")))
+    for command, key in (("status", "session"), ("compat", "comp"), ("updates status", "updates"),
+                         ("modules", "modules"), ("stats", "stats"), ("diag", "timeline_guard"),
+                         ("l1 on / off", "session"), ("mod <id> on / off", "modules")):
+        out("  simturbo.{}  ·  {}".format(command, tr(key)))
+    out("  simturbo.topk 1–12  ·  " + tr("autonomy_pruner"))
 
 
 @sims4.commands.Command("simturbo.status", command_type=sims4.commands.CommandType.Live)
 def cmd_simturbo_status(_connection=None):
     out = sims4.commands.CheatOutput(_connection)
-    t_cnt, c_cnt, mode = cache_accel.get_patched_counts()
-    coexist_pacing, coexist_wd = timeline_engine.get_coexist_status()
-    out("[SimTurbo v1.0.1] Master={} | Native={} | CacheAccel={} (Tests={} / Cached={}) | TopK={}/{} | NpcSlice={}ms".format(
-        "ON" if CONFIG.enabled else "OFF",
-        get_native_status(),
-        mode,
-        t_cnt,
-        c_cnt,
-        CONFIG.pruner_top_k,
-        CONFIG.pruner_player_top_k,
-        CONFIG.npc_autonomy_timeslice_ms,
-    ))
-    mods_str = " | ".join(
-        _format_module_status(m, coexist_pacing, coexist_wd)
-        for m in ALL_MODULE_NAMES
-    )
-    out("  Modules: {}".format(mods_str))
-    p_tot, p_unf, p_burst, p_pulse, p_ewma, p_last, p_budget, p_peak, _ = timeline_engine.get_pacing_stats()
-    wd_evals, wd_tot, wd_live, wd_stall, _ = timeline_engine.get_watchdog_diagnostics()
-    pacing_tag = "COEXIST({})".format(coexist_pacing) if coexist_pacing else ("ACTIVE" if CONFIG.is_active("pacing_controller") else "OFF")
-    wd_tag = "COEXIST({})".format(coexist_wd) if coexist_wd else ("ACTIVE" if CONFIG.is_active("timeline_guard") else "OFF")
-    out("  TimelineEngine: Pacing={} (ticks={} | ewma={:.1f}ms | budget={:.1f}ms | peak={:.1f}ms | bursts={} | pulses={}) | Watchdog={} (evals={} | rescued={} [live={}, stall={}])".format(
-        pacing_tag, p_tot, p_ewma, p_budget, p_peak, p_burst, p_pulse,
-        wd_tag, wd_evals, wd_tot, wd_live, wd_stall,
-    ))
-    soa_st = autonomy_pruner.get_spatial_registry_stats()
-    if soa_st is not None:
-        active, hits, refreshes, dirty = soa_st
-        total = hits + refreshes
-        hit_pct = (hits * 100.0 / total) if total > 0 else 0.0
-        out("  SoA Registry: active={} | hits={} ({:.1f}%) | refreshes={} | dirty_marks={}".format(
-            active, hits, hit_pct, refreshes, dirty
-        ))
-    if CONFIG.stats:
-        st_str = " | ".join("{}={}".format(k, v) for k, v in sorted(CONFIG.stats.items()))
-        out("  Stats: {}".format(st_str))
+    out("[SimTurbo v{}]  {}  ·  {}".format(__version__, tr("session"), _state(CONFIG.enabled)))
+    out("  {}  ·  {}".format(tr("engine"), _engine()))
+    out("  {}  ·  {}".format(tr("comp"), _compat_line()))
+    if CONFIG.compat_blocked:
+        out("  {}  →  simturbo.compat".format(tr("isolated", len(CONFIG.compat_blocked))))
+    if CONFIG.tripped_modules:
+        out("  {}  →  simturbo.modules".format(tr("tripped")))
+    co = timeline_engine.get_coexist_status()
+    for name in ("pacing_controller", "timeline_guard"):
+        out("  {}  ·  {}".format(tr(name), _module(name, co)))
+    out("  {}  →  simturbo.modules / simturbo.stats / simturbo.help".format(tr("details")))
+
+
+@sims4.commands.Command("simturbo.modules", command_type=sims4.commands.CommandType.Live)
+def cmd_modules(_connection=None):
+    out = sims4.commands.CheatOutput(_connection)
+    out("[SimTurbo]  {}  ·  {}".format(tr("modules"), _state(CONFIG.enabled)))
+    co = timeline_engine.get_coexist_status()
+    for name in ALL_MODULE_NAMES:
+        out("  {}  ·  {}  ({})".format(tr(name), _module(name, co), name))
+    out("  {}  ·  simturbo.mod <id> on / off".format(tr("usage")))
+
+
+@sims4.commands.Command("simturbo.stats", command_type=sims4.commands.CommandType.Live)
+def cmd_stats(_connection=None):
+    from simturbo_l1 import native_bridge
+    out = sims4.commands.CheatOutput(_connection)
+    out("[SimTurbo]  {}  ·  {}".format(tr("stats"), _engine()))
+    t_cnt, c_cnt, _ = cache_accel.get_patched_counts()
+    out("  " + tr("tests", t_cnt, c_cnt))
+    out("  " + tr("top", CONFIG.pruner_top_k, CONFIG.pruner_player_top_k))
+    out("  {}  ·  {:.1f} ms".format(tr("budget"), CONFIG.npc_autonomy_timeslice_ms))
+    total, unfinished, bursts, pulses, avg, _, budget, peak, _ = timeline_engine.get_pacing_stats()
+    if total:
+        out("  " + tr("timing", avg, budget, peak))
+        out("  " + tr("pulses", total, unfinished, bursts, pulses))
+    spatial = autonomy_pruner.get_spatial_registry_stats()
+    if spatial is not None:
+        active, hits, refreshes, dirty = spatial
+        out("  " + tr("spatial", active, hits, 100.0 * hits / max(1, hits + refreshes)))
+        out("  " + tr("dirty", refreshes, dirty))
+    if native_bridge._LOADED_PATH:
+        out("  {}  ·  {}".format(tr("dll"), native_bridge._LOADED_PATH))
+    elif native_bridge._LOAD_ERROR:
+        out("  {}  ·  {}".format(tr("failed"), native_bridge._LOAD_ERROR))
+    labels = {"autonomy_objs_pruned": "pruned", "broadcaster_pairs_skipped": "pairs",
+              "reservation_empty_fastpaths": "reservations"}
+    for key, label in labels.items():
+        if key in CONFIG.stats:
+            out("  {}  ·  {:,}".format(tr(label), CONFIG.stats[key]))
+    out("  {}  →  simturbo.counters".format(tr("raw")))
+
+
+@sims4.commands.Command("simturbo.counters", command_type=sims4.commands.CommandType.Live)
+def cmd_counters(_connection=None):
+    out = sims4.commands.CheatOutput(_connection)
+    out("[SimTurbo]  " + tr("raw"))
+    if not CONFIG.stats:
+        out("  " + tr("no_stats"))
+    for name, value in sorted(CONFIG.stats.items()):
+        out("  {}  ·  {:,}".format(tr(name) if name in TEXT else name, value))
 
 
 @sims4.commands.Command("simturbo.diag", command_type=sims4.commands.CommandType.Live)
 def cmd_simturbo_diag(_connection=None):
     out = sims4.commands.CheatOutput(_connection)
-    _, coexist_wd = timeline_engine.get_coexist_status()
-    wd_evals, wd_tot, wd_live, wd_stall, recent = timeline_engine.get_watchdog_diagnostics()
-    out("[SimTurbo v1.0.1 Watchdog Diag] State={} | Evals={} | Rescued={} (Livelock={}, StallMs={})".format(
-        "COEXIST({})".format(coexist_wd) if coexist_wd else ("ACTIVE" if CONFIG.is_active("timeline_guard") else "OFF"),
-        wd_evals, wd_tot, wd_live, wd_stall,
-    ))
+    state = _module("timeline_guard", timeline_engine.get_coexist_status())
+    out("[SimTurbo]  {}  ·  {}".format(tr("timeline_guard"), state))
+    checks, total, live, stall, recent = timeline_engine.get_watchdog_diagnostics()
+    out("  " + tr("diag", checks, total))
     if not recent:
-        out(_get_msg("diag_clean"))
+        out("  " + tr("clean"))
         return
-    out(_get_msg("diag_header"))
-    row_fmt = _get_msg("diag_row")
-    for idx, rec in enumerate(recent, 1):
-        reason, elem_type, mod_name, detail, st_ticks, st_ms, age_sec = rec
-        out(row_fmt.format(
-            idx, reason, age_sec, mod_name, elem_type, st_ticks, st_ms, detail
-        ))
+    out("  {} {}  ·  {} {}".format(tr("livelock"), live, tr("stall"), stall))
+    for idx, (reason, elem, mod, detail, ticks, ms, age) in enumerate(recent, 1):
+        label = tr("livelock") if reason == "LIVELOCK" else tr("stall")
+        out("  #{}  {}  ·  {}".format(idx, label, tr("event", age, ticks, ms)))
+        out("    {}  ·  {} / {}".format(tr("source"), mod, elem))
+        if detail:
+            out("    " + str(detail))
 
 
 @sims4.commands.Command("simturbo.l1", command_type=sims4.commands.CommandType.Live)
@@ -185,33 +168,34 @@ def cmd_simturbo_l1(action="status", _connection=None):
     act = str(action).strip().lower()
     if act in ("on", "enable", "1", "true", "save_on"):
         CONFIG.enabled = True
-        hotpath_accel.apply_state()
         cache_accel.apply_state()
-        t_cnt, c_cnt, mode = cache_accel.get_patched_counts()
+        hotpath_accel.apply_state()
+        _, _, mode = cache_accel.get_patched_counts()
         phase = "L1_L2_ON" if mode == "NATIVE" else "L1_ON"
         switched = CONFIG.notify_profiler_phase(phase)
-        if act == "save_on":
-            CONFIG.save()
-        out(_get_msg("l1_on").format(
-            mode, t_cnt, c_cnt,
-            _get_msg("l1_on_prof").format(phase) if switched else ""
-        ))
+        out("[SimTurbo]  {}  ·  {}".format(tr("session"), _engine()))
+        if switched:
+            out("  {}  ·  {}".format(tr("phase"), _phase(phase)))
     elif act in ("off", "disable", "0", "false", "save_off"):
         CONFIG.enabled = False
-        hotpath_accel.apply_state()
         cache_accel.apply_state()
+        hotpath_accel.apply_state()
         autonomy_pruner.clear_spatial_registry()
         posture_accel.clear_posture_cache()
         ini_cache.clear_ini_cache()
         timeline_engine.reset_state()
         switched = CONFIG.notify_profiler_phase("BASELINE")
-        if act == "save_off":
-            CONFIG.save()
-        out(_get_msg("l1_off").format(
-            _get_msg("l1_off_prof") if switched else ""
-        ))
+        out("[SimTurbo]  {}  ·  {}".format(tr("session"), tr("off")))
+        if switched:
+            out("  {}  ·  {}".format(tr("phase"), _phase("BASELINE")))
     else:
-        cmd_simturbo_status(_connection=_connection)
+        if act == "status":
+            cmd_simturbo_status(_connection=_connection)
+        else:
+            out(tr("usage") + "  ·  simturbo.l1 on / off / save_on / save_off")
+        return
+    if act in ("save_on", "save_off"):
+        out("  " + tr("saved" if CONFIG.save() else "savefail", "SimTurbo_L1.cfg"))
 
 
 @sims4.commands.Command("simturbo.mod", command_type=sims4.commands.CommandType.Live)
@@ -220,24 +204,27 @@ def cmd_simturbo_mod(mod_name="", state="", _connection=None):
     name = str(mod_name).strip().lower()
     st = str(state).strip().lower()
     if name not in ALL_MODULE_NAMES:
-        out(_get_msg("mod_unknown").format(name, ", ".join(ALL_MODULE_NAMES)))
+        out("{}  ·  {}  →  simturbo.modules".format(tr("unknownmod"), name))
         return
     if st in ("on", "1", "true"):
+        if name in CONFIG.compat_blocked:
+            out("{}  ·  {}  →  simturbo.compat".format(tr(name), tr("blocked")))
+            return
         setattr(CONFIG, name, True)
         CONFIG.tripped_modules.discard(name)
         CONFIG.errors[name] = 0
     elif st in ("off", "0", "false"):
         setattr(CONFIG, name, False)
     else:
-        out(_get_msg("mod_usage").format(name))
+        out("{}  ·  simturbo.mod {} on / off".format(tr("usage"), name))
         return
-    if name in ("hotpath_accel", "native_l2"):
-        hotpath_accel.restore_orig()
-        hotpath_accel.apply_state()
     if name in ("cache_accel", "native_l2"):
         # 切换 native_l2 或 cache_accel 时同步热重建/还原原生缓存描述符
         cache_accel.restore_orig_tests()
         cache_accel.apply_state()
+    if name in ("hotpath_accel", "native_l2"):
+        hotpath_accel.restore_orig()
+        hotpath_accel.apply_state()
     if name in ("autonomy_pruner", "native_l2") and not getattr(CONFIG, name):
         autonomy_pruner.clear_spatial_registry()
     if name == "posture_cache" and not CONFIG.posture_cache:
@@ -246,9 +233,10 @@ def cmd_simturbo_mod(mod_name="", state="", _connection=None):
         ini_cache.clear_ini_cache()
     if name in ("pacing_controller", "timeline_guard") and not getattr(CONFIG, name):
         timeline_engine.reset_state()
-    out(_get_msg("mod_set").format(
-        name, "ON" if getattr(CONFIG, name) else "OFF", "ON" if CONFIG.enabled else "OFF"
-    ))
+    out("[SimTurbo]  {}  ·  {}".format(tr(name), _state(getattr(CONFIG, name))))
+    state = _module(name, timeline_engine.get_coexist_status())
+    if state != _state(getattr(CONFIG, name)):
+        out("  " + state)
 
 
 @sims4.commands.Command("simturbo.topk", command_type=sims4.commands.CommandType.Live)
@@ -257,6 +245,48 @@ def cmd_simturbo_topk(k: int = 3, _connection=None):
     val = max(1, min(12, int(k)))
     CONFIG.pruner_top_k = val
     CONFIG.pruner_player_top_k = min(16, val + 1)
-    out(_get_msg("topk_set").format(
-        CONFIG.pruner_top_k, CONFIG.pruner_player_top_k
-    ))
+    out("[SimTurbo]  " + tr("top", CONFIG.pruner_top_k, CONFIG.pruner_player_top_k))
+
+
+@sims4.commands.Command("simturbo.compat", command_type=sims4.commands.CommandType.Live)
+def cmd_compat(_connection=None):
+    out = sims4.commands.CheatOutput(_connection)
+    data = CONFIG.compat_report
+    out("[SimTurbo]  {}  ·  {}".format(tr("comp"), _compat_line()))
+    version = data.get("game")
+    if not version or version == "unknown":
+        version = tr("unknown")
+    if data.get("changed") and data.get("previous") not in (None, "unknown"):
+        version = "{} → {}".format(data["previous"], version)
+    out("  {}  ·  {}".format(tr("game"), version))
+    out("  {}  ·  {}".format(tr("ref"), data.get("reference", tr("unknown"))))
+    if CONFIG.compat_blocked:
+        out("  " + tr("isolated", len(CONFIG.compat_blocked)))
+        if CONFIG.compat_blocked.issuperset(ALL_MODULE_NAMES):
+            out("  " + tr("failedcheck"))
+        else:
+            for name in sorted(CONFIG.compat_blocked):
+                out("    {}  ({})".format(tr(name), name))
+    mismatches = [x for x in data.get("mismatches", ()) if ".pyc:" in x]
+    if mismatches:
+        out("  " + tr("differences"))
+        for x in mismatches[:5]:
+            out("    " + x)
+    filename = "SimTurbo_Compatibility.json"
+    if data.get("report_write_failed") or "error" in data:
+        out("  " + (tr("savefail", filename) if "error" not in data else str(data["error"])))
+    elif len(mismatches) > 5:
+        out("  " + tr("more", len(mismatches) - 5, filename))
+    elif data:
+        out("  {}  ·  {}".format(tr("report"), filename))
+
+
+@sims4.commands.Command("simturbo.updates", command_type=sims4.commands.CommandType.Live)
+def cmd_updates(action="status", _connection=None):
+    out = sims4.commands.CheatOutput(_connection)
+    try:
+        from simturbo_l1 import notices
+        for line in notices.command(str(action).strip().lower()):
+            out(line)
+    except Exception as exc:
+        out("[SimTurbo]  {}  ·  {}".format(tr("ui_error"), type(exc).__name__))

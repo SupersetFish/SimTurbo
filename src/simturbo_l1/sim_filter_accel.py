@@ -28,7 +28,7 @@ _CHEAP_GATE_CLASS_NAMES = frozenset((
     "LivesTogetherFilterTerm",
     "IsRoommateFilterTerm",
     "IsBusyFilterTerm",
-    "SimInfoLODFilterTerm",
+    "SimLODFilterTerm",
 ))
 
 
@@ -68,14 +68,22 @@ def install():
     if orig is None or getattr(orig, "_simturbo_filter_accel", False):
         return
 
-    # 若先加载的第三方选角 Mod（如 NPCC/MCCC/Home Regions）已覆写 _find_sims_matching_filter，则优雅让权
+    # 若先加载的第三方选角 Mod（如 NPCC/MCCC/Home Regions，含使用 @functools.wraps 拷贝 __module__ 的包装器）
+    # 已覆写 _find_sims_matching_filter（EA 原版无 __wrapped__），则优雅让权
     orig_mod = str(getattr(orig, "__module__", "") or "")
-    if orig_mod and orig_mod != "filters.sim_filter_service" and not orig_mod.startswith("simturbo_"):
+    if (
+        (orig_mod and orig_mod != "filters.sim_filter_service" and not orig_mod.startswith("simturbo_"))
+        or getattr(orig, "__wrapped__", None) is not None
+    ):
         return
 
     @functools.wraps(orig)
     def _fast_find_sims_matching_filter(self, constrained_sim_ids=None, **kwargs):
-        if not CONFIG.is_active("sim_filter_accel") or getattr(self, "_sim_gsi_logging_data", None) is not None:
+        if (
+            not CONFIG.is_active("sim_filter_accel")
+            or getattr(self, "_sim_gsi_logging_data", None) is not None
+            or getattr(self, "_gsi_logging_data", None) is not None
+        ):
             return orig(self, constrained_sim_ids=constrained_sim_ids, **kwargs)
         try:
             filter_terms = list(self._sim_filter.get_filter_terms())

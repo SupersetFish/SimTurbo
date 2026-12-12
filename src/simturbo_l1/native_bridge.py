@@ -16,47 +16,47 @@ PYD_FILENAME = "simturbo_native_x64.pyd"
 
 
 def _candidate_pyd_paths():
-    paths = []
-    # 0. 可选环境变量覆盖（用于无游戏本体的 CI 自动化验证）
-    env_pyd = os.environ.get("SIMTURBO_NATIVE_PYD")
-    if env_pyd:
-        paths.append(os.path.abspath(env_pyd))
-    # 1. 与 SimTurbo_L1.ts4script 同目录（典型：Mods/41_SimTurbo/simturbo_native_x64.pyd）
-    try:
-        archive = getattr(__loader__, "archive", None)
-        if archive:
-            paths.append(os.path.join(os.path.dirname(os.path.abspath(archive)), PYD_FILENAME))
-    except Exception:
-        pass
-    # 2. 开发源码/单元测试时的 dist 目录
-    here = os.path.dirname(os.path.abspath(__file__))
-    paths.append(os.path.join(here, PYD_FILENAME))
-    paths.append(os.path.abspath(os.path.join(here, "..", "..", "dist", PYD_FILENAME)))
-    return paths
+    """发行包只接受同目录原生库。未知加载器、缺失或符号链接均回退到 Python。"""
+    archive = getattr(__loader__, "archive", None)
+    if not archive:
+        # 部分游戏加载器只提供带有归档前缀的 __file__。
+        prefix = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if not prefix.lower().endswith(".ts4script"):
+            return ()
+        archive = prefix
+    archive = os.path.abspath(archive)
+    if not archive.lower().endswith(".ts4script") or not os.path.isfile(archive):
+        return ()
+    path = os.path.join(os.path.dirname(archive), PYD_FILENAME)
+    if os.path.islink(archive) or os.path.islink(path):
+        return ()
+    return (path,)
 
 
 def load_native(force_retry=False):
     global _NATIVE_MOD, _LOAD_ATTEMPTED, _LOAD_ERROR, _LOADED_PATH
-    if _LOAD_ATTEMPTED and not force_retry:
+    from simturbo_l1.config import CONFIG
+    if "native_l2" in CONFIG.compat_blocked:
+        return None
+    if _NATIVE_MOD is not None or (_LOAD_ATTEMPTED and not force_retry):
         return _NATIVE_MOD
     _LOAD_ATTEMPTED = True
-    _LOAD_ERROR = ""
-
-    for path in _candidate_pyd_paths():
-        if not os.path.isfile(path):
-            continue
-        try:
+    _LOADED_PATH = ""
+    _LOAD_ERROR = "No local " + PYD_FILENAME
+    try:
+        for path in _candidate_pyd_paths():
+            if not os.path.isfile(path):
+                return None
             loader = importlib.machinery.ExtensionFileLoader("simturbo_native_x64", path)
             spec = importlib.util.spec_from_loader("simturbo_native_x64", loader)
             mod = importlib.util.module_from_spec(spec)
             loader.exec_module(mod)
             _NATIVE_MOD = mod
             _LOADED_PATH = path
-            return _NATIVE_MOD
-        except Exception as exc:
-            _LOAD_ERROR = repr(exc)
-    if not _LOAD_ERROR:
-        _LOAD_ERROR = "simturbo_native_x64.pyd not found"
+            _LOAD_ERROR = ""
+            return mod
+    except Exception as exc:
+        _LOAD_ERROR = repr(exc)
     return None
 
 
@@ -75,12 +75,19 @@ def get_loaded_native():
 
 
 def get_native_status():
+    from simturbo_l1.config import CONFIG
+    if "native_l2" in CONFIG.compat_blocked:
+        return "INCOMPATIBLE"
+    if "native_l2" in CONFIG.tripped_modules:
+        return "TRIPPED"
+    if not CONFIG.enabled or not CONFIG.native_l2:
+        return "DISABLED (loaded)" if _NATIVE_MOD is not None else "DISABLED"
     if not _LOAD_ATTEMPTED:
         load_native()
     if _NATIVE_MOD is None:
         return "UNAVAILABLE ({})".format(_LOAD_ERROR or "not loaded")
     try:
         ver, feat, threads = _NATIVE_MOD.get_build_info()
-        return "LOADED {} [{}] ({}T)".format(ver, feat, threads)
+        return "LOADED {} [{}] ({}T) {}".format(ver, feat, threads, _LOADED_PATH)
     except Exception as exc:
         return "ERROR ({})".format(exc)

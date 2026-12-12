@@ -21,12 +21,39 @@ Hook 点:
 import array
 import functools
 import heapq
+import sys
+import weakref
 
-from simturbo_l1.config import CONFIG
+from simturbo_l1.config import CONFIG, patch_component_method
 from simturbo_l1.native_bridge import get_loaded_native, get_native
 
 _INSTALLED = False
 _SYNC_HOOKS_INSTALLED = False
+_LAST_RAW_COUNTS = weakref.WeakKeyDictionary()
+_LAST_RAW_COUNTS_FALLBACK = {}
+_MOTIVES_UNSET = object()
+
+
+def _record_last_raw_count(req, raw_len):
+    """记录本次自主请求剪枝前的原始候选数（绝不向 req 实例写入属性，兼容 __slots__）。"""
+    try:
+        _LAST_RAW_COUNTS[req] = raw_len
+    except TypeError:
+        if len(_LAST_RAW_COUNTS_FALLBACK) >= 64:
+            _LAST_RAW_COUNTS_FALLBACK.clear()
+        _LAST_RAW_COUNTS_FALLBACK[id(req)] = raw_len
+
+
+def consume_last_raw_count(req, default_count):
+    """供 L0 Profiler 读取并弹出最近一次剪枝前候选总数。"""
+    try:
+        val = _LAST_RAW_COUNTS.pop(req, None)
+        if val is not None:
+            return val
+    except TypeError:
+        pass
+    val = _LAST_RAW_COUNTS_FALLBACK.pop(id(req), None)
+    return default_count if val is None else val
 
 
 def clear_spatial_registry():
@@ -60,25 +87,131 @@ def _extract_xz(obj):
     return pos.x, getattr(pos, "y", 0.0)
 
 
+def _collect_pref_ids_from_value(val, out):
+    if isinstance(val, int) and not isinstance(val, bool):
+        if val != 0:
+            out.add(val)
+    elif isinstance(val, (set, frozenset, list, tuple)):
+        for item in val:
+            if isinstance(item, int) and not isinstance(item, bool) and item != 0:
+                out.add(item)
+    elif isinstance(val, dict):
+        for k in val.keys():
+            if isinstance(k, int) and not isinstance(k, bool) and k != 0:
+                out.add(k)
+
+
+def _collect_ids_from_preference_tracker(tracker, zone_id, out):
+    if tracker is None:
+        return
+    # 1. AutonomyObjectPreferenceTracker 覆盖层（可能位于 _ProxyObjectPreferenceTracker._owner 或 tracker 本身）
+    #    同时豁免当前 Sim 与已被他人覆盖锁定的家具（DISALLOWED），防止已锁定家具挤占公共距离 Top-K 名额
+    for override_holder in (getattr(tracker, "_owner", None), tracker):
+        obj_tag_map = getattr(override_holder, "_object_tag_to_sim", None)
+        if isinstance(obj_tag_map, dict) and obj_tag_map:
+            for k, owner_sim in obj_tag_map.items():
+                if owner_sim is not None and isinstance(k, tuple) and len(k) >= 1:
+                    obj_id = k[0]
+                    if isinstance(obj_id, int) and not isinstance(obj_id, bool) and obj_id != 0:
+                        out.add(obj_id)
+        sim_tag_map = getattr(override_holder, "_sim_tag_to_object", None)
+        if isinstance(sim_tag_map, dict) and sim_tag_map:
+            for obj_id in sim_tag_map.values():
+                if isinstance(obj_id, int) and not isinstance(obj_id, bool) and obj_id != 0:
+                    out.add(obj_id)
+
+    # 2. HouseholdObjectPreferenceTracker 基础层（管理现代认领床位 / USE_ONLY / 他人 DISALLOWED 家具）
+    #    与 OwnableComponent 策略一致：当前地段内所有存在认领记录的对象统一豁免出公共竞争桶
+    base = getattr(tracker, "_base_tracker", tracker)
+    if base is None:
+        return
+    zone_datas = getattr(base, "_zone_object_preference_datas", None)
+    if isinstance(zone_datas, dict):
+        for z_key, z_data in zone_datas.items():
+            if zone_id is not None and isinstance(z_key, tuple) and len(z_key) >= 1 and z_key[0] != zone_id:
+                continue
+            obj_to_sim = getattr(z_data, "object_to_sim", None)
+            if isinstance(obj_to_sim, dict) and obj_to_sim:
+                for obj_id, sub_map in obj_to_sim.items():
+                    if sub_map and isinstance(obj_id, int) and not isinstance(obj_id, bool) and obj_id != 0:
+                        out.add(obj_id)
+            sim_to_obj = getattr(z_data, "_sim_to_object", None)
+            if isinstance(sim_to_obj, dict) and sim_to_obj:
+                for entry in sim_to_obj.values():
+                    if entry is not None:
+                        obj_id = entry[0] if (isinstance(entry, tuple) and len(entry) >= 1) else entry
+                        if isinstance(obj_id, int) and not isinstance(obj_id, bool) and obj_id != 0:
+                            out.add(obj_id)
+
+
 def _get_preferred_object_ids(sim):
+    """
+    提取 EA v1.130 中当前 Sim 的偏好家具及当前地段所有已认领/受覆盖锁定家具 ID（100% 豁免自主剪枝）：
+      1. sim_info.autonomy_scoring_preferences（dict[tag -> obj_id]）
+      2. sim_info.autonomy_use_preferences（dict[tag -> obj_id]）
+      3. services.object_preference_tracker() 及 sim_info.household.object_preference_tracker
+         （含 HouseholdObjectPreferenceTracker 全员认领床位/他人 DISALLOWED 家具与 AutonomyObjectPreferenceTracker 覆盖）
+    """
     out = set()
     try:
         sim_info = getattr(sim, "sim_info", None)
-        prefs = getattr(sim_info, "autonomy_preferences", None)
-        if prefs is None:
-            return out
-        obj_map = getattr(prefs, "_object_preferences", None)
-        if isinstance(obj_map, dict):
-            for v in obj_map.values():
-                if isinstance(v, int):
-                    out.add(v)
-                elif isinstance(v, (set, list, tuple)):
-                    out.update(v)
-                elif isinstance(v, dict):
-                    out.update(v.keys())
+        if sim_info is not None:
+            for attr_name in ("autonomy_scoring_preferences", "autonomy_use_preferences"):
+                pref_map = getattr(sim_info, attr_name, None)
+                if isinstance(pref_map, dict):
+                    for v in pref_map.values():
+                        _collect_pref_ids_from_value(v, out)
+
+        services_mod = sys.modules.get("services")
+        zone_id = None
+        seen_trackers = set()
+        if services_mod is not None:
+            z_fn = getattr(services_mod, "current_zone_id", None)
+            if callable(z_fn):
+                zone_id = z_fn()
+            tr_fn = getattr(services_mod, "object_preference_tracker", None)
+            if callable(tr_fn):
+                tr = tr_fn()
+                if tr is not None:
+                    seen_trackers.add(id(tr))
+                    _collect_ids_from_preference_tracker(tr, zone_id, out)
+
+        hh = getattr(sim_info, "household", None) if sim_info is not None else None
+        hh_tr = getattr(hh, "object_preference_tracker", None) if hh is not None else None
+        if hh_tr is not None and id(hh_tr) not in seen_trackers:
+            _collect_ids_from_preference_tracker(hh_tr, zone_id, out)
     except Exception:
         pass
     return out
+
+
+def _is_object_in_use(obj):
+    """多部件家具预约挂在子 Part 上，优先读取 EA ReservationMixin.self_or_part_in_use。"""
+    val = getattr(obj, "self_or_part_in_use", None)
+    if val is not None:
+        return bool(val)
+    return bool(getattr(obj, "in_use", False))
+
+
+def _is_object_in_use_by(obj, sim):
+    """检查对象本体及其全部子 Part 是否正被当前 Sim 预约/使用。"""
+    in_use_by = getattr(obj, "in_use_by", None)
+    if callable(in_use_by):
+        try:
+            if in_use_by(sim):
+                return True
+        except Exception:
+            pass
+    parts = getattr(obj, "parts", None)
+    if parts:
+        try:
+            for part in parts:
+                p_fn = getattr(part, "in_use_by", None)
+                if callable(p_fn) and p_fn(sim):
+                    return True
+        except Exception:
+            pass
+    return False
 
 
 def _compute_state_sig(obj):
@@ -203,26 +336,20 @@ def prune_candidates(sim, candidates, top_k, use_native=True, use_direct_soa=Tru
             kept.append(obj)
             continue
 
-        # 个人专属归属家具（如指定床铺/专属电脑/私人物品）一律豁免，避免误剪 Sim 自己的物件
-        oc = getattr(obj, "ownership_component", None)
-        if oc is not None:
-            get_owner = getattr(oc, "get_sim_owner_id", None)
-            if callable(get_owner):
-                try:
-                    if get_owner():
-                        kept.append(obj)
-                        continue
-                except Exception:
-                    pass
-
-        in_use_by = getattr(obj, "in_use_by", None)
-        if callable(in_use_by):
+        # 个人专属归属家具（Sims 4 实机组件名为 ownable_component，亦可通过 get_sim_owner_id 导出）
+        oc = getattr(obj, "ownable_component", None)
+        get_owner = getattr(oc, "get_sim_owner_id", None) if oc is not None else getattr(obj, "get_sim_owner_id", None)
+        if callable(get_owner):
             try:
-                if in_use_by(sim):
+                if get_owner():
                     kept.append(obj)
                     continue
             except Exception:
                 pass
+
+        if _is_object_in_use_by(obj, sim):
+            kept.append(obj)
+            continue
 
         defn = getattr(obj, "definition", None)
         def_id = getattr(defn, "id", None) if defn is not None else None
@@ -237,7 +364,7 @@ def prune_candidates(sim, candidates, top_k, use_native=True, use_direct_soa=Tru
                 is_out = bool(is_out())
             except Exception:
                 is_out = False
-        in_use = bool(getattr(obj, "in_use", False))
+        in_use = _is_object_in_use(obj)
         state_sig = _compute_state_sig(obj)
         ox, oz = _extract_xz(obj)
 
@@ -310,7 +437,7 @@ def _mark_dirty_safe(obj):
 
 
 def _install_spatial_sync_hooks():
-    """安装 7 组低频事件增量同步钩子，保持 C++23 常驻地段 SoA 空间缓存与游戏状态 100% 实时一致。"""
+    """安装 8 组低频事件增量同步钩子，保持 C++23 常驻地段 SoA 空间缓存与游戏状态 100% 实时一致。"""
     global _SYNC_HOOKS_INSTALLED
     if _SYNC_HOOKS_INSTALLED:
         return
@@ -323,6 +450,7 @@ def _install_spatial_sync_hooks():
         if not getattr(orig_rm, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_rm)
             def _sync_obj_remove(self, obj, *args, **kwargs):
+                parent = getattr(obj, "parent", None) if obj is not None else None
                 try:
                     return orig_rm(self, obj, *args, **kwargs)
                 finally:
@@ -332,6 +460,8 @@ def _install_spatial_sync_hooks():
                             mod.remove_object(obj)
                         except Exception:
                             pass
+                    if parent is not None:
+                        _mark_dirty_safe(parent)
             _sync_obj_remove._simturbo_l2_spatial_sync = True
             ObjectManager.remove = _sync_obj_remove
     except Exception:
@@ -386,19 +516,48 @@ def _install_spatial_sync_hooks():
     except Exception:
         pass
 
-    # 4. StateComponent.set_state -> 家具状态变化（损坏/变脏/开关/烹饪阶段等）标脏
+    # 4. StateComponent.set_state（含 @componentmethod 宿主导出同步）+ _trigger_on_state_changed 全路径标脏（含父表面联动）
     try:
         from objects.components.state import StateComponent
         orig_set_state = StateComponent.set_state
         if not getattr(orig_set_state, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_set_state)
-            def _sync_set_state(self, state, new_value, *args, **kwargs):
+            def _sync_set_state(self, *args, **kwargs):
+                owner = getattr(self, "owner", None)
+                pre_parent = getattr(owner, "parent", None) if owner is not None else None
                 try:
-                    return orig_set_state(self, state, new_value, *args, **kwargs)
+                    return orig_set_state(self, *args, **kwargs)
                 finally:
-                    _mark_dirty_safe(getattr(self, "owner", None))
+                    cur_owner = getattr(self, "owner", None) or owner
+                    if cur_owner is not None:
+                        _mark_dirty_safe(cur_owner)
+                        cur_parent = getattr(cur_owner, "parent", None)
+                        if cur_parent is not None:
+                            _mark_dirty_safe(cur_parent)
+                    if pre_parent is not None:
+                        _mark_dirty_safe(pre_parent)
             _sync_set_state._simturbo_l2_spatial_sync = True
-            StateComponent.set_state = _sync_set_state
+            patch_component_method(StateComponent, "set_state", _sync_set_state)
+
+        orig_trigger_sc = getattr(StateComponent, "_trigger_on_state_changed", None)
+        if orig_trigger_sc is not None and not getattr(orig_trigger_sc, "_simturbo_l2_spatial_sync", False):
+            @functools.wraps(orig_trigger_sc)
+            def _sync_trigger_sc(self, *args, **kwargs):
+                owner = getattr(self, "owner", None)
+                pre_parent = getattr(owner, "parent", None) if owner is not None else None
+                try:
+                    return orig_trigger_sc(self, *args, **kwargs)
+                finally:
+                    cur_owner = getattr(self, "owner", None) or owner
+                    if cur_owner is not None:
+                        _mark_dirty_safe(cur_owner)
+                        cur_parent = getattr(cur_owner, "parent", None)
+                        if cur_parent is not None:
+                            _mark_dirty_safe(cur_parent)
+                    if pre_parent is not None:
+                        _mark_dirty_safe(pre_parent)
+            _sync_trigger_sc._simturbo_l2_spatial_sync = True
+            StateComponent._trigger_on_state_changed = _sync_trigger_sc
     except Exception:
         pass
 
@@ -429,9 +588,35 @@ def _install_spatial_sync_hooks():
     except Exception:
         pass
 
-    # 6. ClientObjectMixin.on_parent_change -> 桌面放/取盘子、作业本等父子槽位变动同步新旧父物体与自身
+    # 6. ClientObjectMixin._add_child / _remove_child / on_parent_change -> 桌面放/取/直接销毁盘子等父子槽位变动全路径标脏
     try:
         from objects.client_object_mixin import ClientObjectMixin
+        orig_add_ch = getattr(ClientObjectMixin, "_add_child", None)
+        if orig_add_ch is not None and not getattr(orig_add_ch, "_simturbo_l2_spatial_sync", False):
+            @functools.wraps(orig_add_ch)
+            def _sync_add_child(self, child, *args, **kwargs):
+                try:
+                    return orig_add_ch(self, child, *args, **kwargs)
+                finally:
+                    _mark_dirty_safe(self)
+                    if child is not None:
+                        _mark_dirty_safe(child)
+            _sync_add_child._simturbo_l2_spatial_sync = True
+            ClientObjectMixin._add_child = _sync_add_child
+
+        orig_rm_ch = getattr(ClientObjectMixin, "_remove_child", None)
+        if orig_rm_ch is not None and not getattr(orig_rm_ch, "_simturbo_l2_spatial_sync", False):
+            @functools.wraps(orig_rm_ch)
+            def _sync_rm_child(self, child, *args, **kwargs):
+                try:
+                    return orig_rm_ch(self, child, *args, **kwargs)
+                finally:
+                    _mark_dirty_safe(self)
+                    if child is not None:
+                        _mark_dirty_safe(child)
+            _sync_rm_child._simturbo_l2_spatial_sync = True
+            ClientObjectMixin._remove_child = _sync_rm_child
+
         orig_parent = ClientObjectMixin.on_parent_change
         if not getattr(orig_parent, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_parent)
@@ -450,32 +635,135 @@ def _install_spatial_sync_hooks():
     except Exception:
         pass
 
-    # 7. InventoryComponent.system_add_object / on_object_removed -> 物品进出容器/随身背包同步容器与物品
+    # 7. InventoryComponent.on_object_inserted / system_add_object / on_object_removed ->
+    #    全路径同步玩家拖拽(player_try_add_object)、读档(add_from_load)、系统入库与多容器共享 InventoryStorage
     try:
         from objects.components.inventory import InventoryComponent
-        orig_inv_add = InventoryComponent.system_add_object
-        if not getattr(orig_inv_add, "_simturbo_l2_spatial_sync", False):
-            @functools.wraps(orig_inv_add)
-            def _sync_inv_add(self, obj, *args, **kwargs):
-                try:
-                    return orig_inv_add(self, obj, *args, **kwargs)
-                finally:
-                    _mark_dirty_safe(getattr(self, "owner", None))
-                    _mark_dirty_safe(obj)
-            _sync_inv_add._simturbo_l2_spatial_sync = True
-            InventoryComponent.system_add_object = _sync_inv_add
+        for inv_meth in ("on_object_inserted", "system_add_object", "on_object_removed"):
+            orig_inv_fn = getattr(InventoryComponent, inv_meth, None)
+            if orig_inv_fn is None or getattr(orig_inv_fn, "_simturbo_l2_spatial_sync", False):
+                continue
 
-        orig_inv_rm = InventoryComponent.on_object_removed
-        if not getattr(orig_inv_rm, "_simturbo_l2_spatial_sync", False):
-            @functools.wraps(orig_inv_rm)
-            def _sync_inv_rm(self, obj, *args, **kwargs):
+            def _make_inv_sync(fn):
+                @functools.wraps(fn)
+                def _sync_inv_op(self, *args, **kwargs):
+                    obj = args[0] if args else kwargs.get("obj")
+                    owner = getattr(self, "owner", None)
+                    pre_parent = getattr(owner, "parent", None) if owner is not None else None
+                    try:
+                        return fn(self, *args, **kwargs)
+                    finally:
+                        cur_owner = getattr(self, "owner", None) or owner
+                        if cur_owner is not None:
+                            _mark_dirty_safe(cur_owner)
+                            cur_parent = getattr(cur_owner, "parent", None)
+                            if cur_parent is not None:
+                                _mark_dirty_safe(cur_parent)
+                        if pre_parent is not None:
+                            _mark_dirty_safe(pre_parent)
+                        if obj is not None:
+                            _mark_dirty_safe(obj)
+                _sync_inv_op._simturbo_l2_spatial_sync = True
+                return _sync_inv_op
+
+            patch_component_method(InventoryComponent, inv_meth, _make_inv_sync(orig_inv_fn))
+    except Exception:
+        pass
+
+    # 8. OwnableComponent.update_ownership / update_sim_ownership -> 家具专属归属权变更同步标脏
+    try:
+        from objects.components.ownable_component import OwnableComponent
+        for meth_name in ("update_ownership", "update_sim_ownership"):
+            orig_own = getattr(OwnableComponent, meth_name, None)
+            if orig_own is None or getattr(orig_own, "_simturbo_l2_spatial_sync", False):
+                continue
+
+            def _make_own_sync(fn):
+                @functools.wraps(fn)
+                def _sync_own_change(self, *args, **kwargs):
+                    try:
+                        return fn(self, *args, **kwargs)
+                    finally:
+                        _mark_dirty_safe(getattr(self, "owner", None))
+                _sync_own_change._simturbo_l2_spatial_sync = True
+                return _sync_own_change
+
+            patch_component_method(OwnableComponent, meth_name, _make_own_sync(orig_own))
+    except Exception:
+        pass
+
+    # 9. 动态 CraftingComponent 增删同步（CraftingProcess.add_crafting_component_to_object / CraftingComponent.on_add / on_remove / on_mutated）
+    try:
+        from crafting.crafting_process import CraftingProcess
+        orig_add_craft = getattr(CraftingProcess, "add_crafting_component_to_object", None)
+        if orig_add_craft is not None and not getattr(orig_add_craft, "_simturbo_l2_spatial_sync", False):
+            @functools.wraps(orig_add_craft)
+            def _sync_add_craft(self, obj, *args, **kwargs):
                 try:
-                    return orig_inv_rm(self, obj, *args, **kwargs)
+                    return orig_add_craft(self, obj, *args, **kwargs)
                 finally:
-                    _mark_dirty_safe(getattr(self, "owner", None))
-                    _mark_dirty_safe(obj)
-            _sync_inv_rm._simturbo_l2_spatial_sync = True
-            InventoryComponent.on_object_removed = _sync_inv_rm
+                    if obj is not None:
+                        _mark_dirty_safe(obj)
+                        _mark_dirty_safe(getattr(obj, "parent", None))
+            _sync_add_craft._simturbo_l2_spatial_sync = True
+            CraftingProcess.add_crafting_component_to_object = _sync_add_craft
+    except Exception:
+        pass
+
+    try:
+        from objects.components.crafting_component import CraftingComponent
+        for cc_meth in ("on_add", "on_remove", "on_mutated"):
+            orig_cc = getattr(CraftingComponent, cc_meth, None)
+            if orig_cc is None or getattr(orig_cc, "_simturbo_l2_spatial_sync", False):
+                continue
+
+            def _make_cc_sync(fn):
+                @functools.wraps(fn)
+                def _sync_cc_change(self, *args, **kwargs):
+                    owner = getattr(self, "owner", None)
+                    parent = getattr(owner, "parent", None) if owner is not None else None
+                    try:
+                        return fn(self, *args, **kwargs)
+                    finally:
+                        if owner is not None:
+                            _mark_dirty_safe(owner)
+                            cur_parent = getattr(owner, "parent", None)
+                            if cur_parent is not None:
+                                _mark_dirty_safe(cur_parent)
+                        if parent is not None:
+                            _mark_dirty_safe(parent)
+                _sync_cc_change._simturbo_l2_spatial_sync = True
+                return _sync_cc_change
+
+            setattr(CraftingComponent, cc_meth, _make_cc_sync(orig_cc))
+    except Exception:
+        pass
+
+    # 10. ScriptObject.add_dynamic_commodity_flags / remove_dynamic_commodity_flags -> 子物体动态 commodity_flags 变更联动父表面标脏
+    try:
+        from objects.script_object import ScriptObject
+        for cf_meth in ("add_dynamic_commodity_flags", "remove_dynamic_commodity_flags"):
+            orig_cf = getattr(ScriptObject, cf_meth, None)
+            if orig_cf is None or getattr(orig_cf, "_simturbo_l2_spatial_sync", False):
+                continue
+
+            def _make_cf_sync(fn):
+                @functools.wraps(fn)
+                def _sync_cf_change(self, *args, **kwargs):
+                    pre_parent = getattr(self, "parent", None)
+                    try:
+                        return fn(self, *args, **kwargs)
+                    finally:
+                        _mark_dirty_safe(self)
+                        cur_parent = getattr(self, "parent", None)
+                        if cur_parent is not None:
+                            _mark_dirty_safe(cur_parent)
+                        if pre_parent is not None:
+                            _mark_dirty_safe(pre_parent)
+                _sync_cf_change._simturbo_l2_spatial_sync = True
+                return _sync_cf_change
+
+            setattr(ScriptObject, cf_meth, _make_cf_sync(orig_cf))
     except Exception:
         pass
 
@@ -490,21 +778,33 @@ def install():
 
     from autonomy.autonomy_request import AutonomyRequest
 
-    orig = AutonomyRequest.objects_to_score_gen
+    cur_fn = AutonomyRequest.objects_to_score_gen
+    if getattr(cur_fn, "_simturbo_l1_pruner", False):
+        return
+
+    # 兼容任意加载顺序：仅当最外层严格是本模组 Profiler 自身包装对象时才解包重排，
+    # 若中间夹有第三方 Mod 使用 @functools.wraps 拷贝了属性的钩子则绝不解包丢弃
+    prof_hooks = sys.modules.get("simturbo_profiler.hooks")
+    our_prof_wrapper = getattr(prof_hooks, "_OUR_OBJECTS_TO_SCORE_WRAPPER", None) if prof_hooks is not None else None
+    prof_was_outer = (our_prof_wrapper is not None and cur_fn is our_prof_wrapper)
+    orig = getattr(cur_fn, "_simturbo_prof_orig", cur_fn) if prof_was_outer else cur_fn
     if getattr(orig, "_simturbo_l1_pruner", False):
         return
 
     @functools.wraps(orig)
-    def _pruned_objects_to_score_gen(self, motives):
+    def _pruned_objects_to_score_gen(self, motives=_MOTIVES_UNSET):
         if not CONFIG.is_active("autonomy_pruner") or getattr(self, "object_list", None):
-            yield from orig(self, motives)
+            if motives is _MOTIVES_UNSET:
+                yield from orig(self)
+            else:
+                yield from orig(self, motives)
             return
 
         # 绝不将 orig 生成器异常捕获后二次重跑
-        raw_candidates = list(orig(self, motives))
+        raw_candidates = list(orig(self) if motives is _MOTIVES_UNSET else orig(self, motives))
 
         raw_len = len(raw_candidates)
-        self._simturbo_last_raw_count = raw_len
+        _record_last_raw_count(self, raw_len)
 
         if raw_len <= CONFIG.pruner_min_candidates:
             for obj in raw_candidates:
@@ -528,4 +828,15 @@ def install():
 
     _pruned_objects_to_score_gen._simturbo_l1_pruner = True
     _pruned_objects_to_score_gen._simturbo_l1_orig = orig
+
+    if prof_was_outer:
+        wrap_factory = getattr(prof_hooks, "_wrap_objects_to_score", None) if prof_hooks is not None else None
+        if callable(wrap_factory):
+            rewrapped = wrap_factory(_pruned_objects_to_score_gen)
+            rewrapped._simturbo_prof_wrapped = True
+            rewrapped._simturbo_prof_orig = _pruned_objects_to_score_gen
+            prof_hooks._OUR_OBJECTS_TO_SCORE_WRAPPER = rewrapped
+            AutonomyRequest.objects_to_score_gen = rewrapped
+            return
+
     AutonomyRequest.objects_to_score_gen = _pruned_objects_to_score_gen

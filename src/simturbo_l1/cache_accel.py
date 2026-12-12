@@ -8,15 +8,18 @@ SimTurbo L1.5 + L2 Module 2:
   (B) TooltipComponent.update_object_tooltip 全局缓存核爆止血。
 """
 import functools
+import os
 import sys
 
-from simturbo_l1.config import CONFIG
+from simturbo_l1.config import CONFIG, patch_component_method
 from simturbo_l1.native_bridge import get_native
 
 _INSTALLED = False
+_OUR_CLEAR_ALL_CACHES = None
 # (owner_obj, attr_name, orig_descriptor, is_classmethod, is_staticmethod, orig_fn, kind, maxsize, key_fn)
 _PATCH_TARGETS = []
 _PATCH_KEYS = set()
+_INSTALLED_DESCS = {}  # (id(owner), attr_name) -> installed descriptor object（保护后加载第三方 Mod 钩子不被热切抹除）
 _ACTIVE_MODE = "OFF"  # "OFF" | "PY" | "NATIVE"
 _IN_TOOLTIP_DEPTH = 0
 _MISSING = object()
@@ -69,7 +72,7 @@ def _make_fast_cached_test_wrapper_py(orig_fn, caches_mod):
                 state[0] = gv
                 fast_wrapper.cache_version = gv
 
-        prefix = (test,) + args if args else test
+        prefix = (test,) + args
         if kwargs:
             kw_items = _tuple(kwargs.items()) if len(kwargs) == 1 else _tuple(_sorted(kwargs.items()))
             key = (prefix, _kw_marker, kw_items)
@@ -217,10 +220,17 @@ def _inspect_standard_ea_cached_test(fn, caches_mod):
     closure = getattr(fn, "__closure__", None)
     if code is None or not closure:
         return False, None
-    # 校验闭包自由变量是否与 caches.cached_test 自身一致（过滤掉外层第三方 Mod 包装）
-    caches_file = getattr(caches_mod, "__file__", None)
-    if caches_file and getattr(code, "co_filename", None):
-        if code.co_filename.replace("\\", "/").lower() != str(caches_file).replace("\\", "/").lower():
+    # 校验字节码同源（真机 core.zip/caches.pyc 中 co_filename 为 EA 编译期路径 T:\...\caches.py，
+    # 必与运行期 caches.__file__ 不同！故必须比对 caches.cached_test.__code__.co_filename）
+    fn_co_file = getattr(code, "co_filename", None)
+    ct_fn = getattr(caches_mod, "cached_test", None)
+    ct_code = getattr(ct_fn, "__code__", None)
+    expected_co_file = getattr(ct_code, "co_filename", None) if ct_code is not None else None
+    if expected_co_file and fn_co_file:
+        if fn_co_file.replace("\\", "/").lower() != expected_co_file.replace("\\", "/").lower():
+            return False, None
+    elif fn_co_file:
+        if os.path.basename(fn_co_file.replace("\\", "/")).lower() != "caches.py":
             return False, None
     if code.co_freevars != ("fn", "wrapper") and not set(code.co_freevars).issubset({"fn", "wrapper", "cache", "caches", "debug_cache"}):
         return False, None
@@ -266,6 +276,9 @@ def _discover_patch_targets():
             # 类方法 / 实例方法
             elif isinstance(val, type) and getattr(val, "__module__", "") == mod_name:
                 for mname, mdesc in list(val.__dict__.items()):
+                    # 显式排除由 hotpath_accel 专管的目标，杜绝热切换时两模块互相覆写
+                    if val.__name__ == "Posture" and mod_name == "postures.posture" and mname == "is_valid_target":
+                        continue
                     is_cm = isinstance(mdesc, classmethod)
                     is_sm = isinstance(mdesc, staticmethod)
                     fn_obj = mdesc.__func__ if (is_cm or is_sm) else mdesc
@@ -278,6 +291,23 @@ def _discover_patch_targets():
                     if ok:
                         _PATCH_KEYS.add(tkey)
                         _PATCH_TARGETS.append((val, mname, mdesc, is_cm, is_sm, orig_fn, "cached", ms, kfn))
+
+
+def _is_hotpath_owned(owner, attr_name):
+    """检查目标属性当前是否归 hotpath_accel 专管，防止 cache_accel 热切或还原时覆盖。"""
+    try:
+        cur = owner.__dict__.get(attr_name) if isinstance(owner, type) else getattr(owner, attr_name, None)
+        if isinstance(cur, (classmethod, staticmethod)):
+            cur = cur.__func__
+        return bool(getattr(cur, "_simturbo_hotpath_owned", False))
+    except Exception:
+        return False
+
+
+def _get_raw_owner_attr(owner, attr_name):
+    if isinstance(owner, type):
+        return owner.__dict__.get(attr_name, _MISSING)
+    return getattr(owner, attr_name, _MISSING)
 
 
 def apply_state():
@@ -306,6 +336,13 @@ def apply_state():
         test_cnt = 0
         cached_cnt = 0
         for owner, attr_name, orig_desc, is_cm, is_sm, orig_fn, kind, maxsize, key_fn in targets_to_patch:
+            if _is_hotpath_owned(owner, attr_name):
+                continue
+            slot_key = (id(owner), attr_name)
+            expected_cur = _INSTALLED_DESCS.get(slot_key, orig_desc)
+            if _get_raw_owner_attr(owner, attr_name) is not expected_cur:
+                # 当前槽位已被后加载的第三方 Mod 覆写或包装，绝不强行覆盖抹除！
+                continue
             if kind == "test":
                 wrapped = _make_fast_cached_test_wrapper(orig_fn, caches, prefer_native=want_native)
                 test_cnt += 1
@@ -313,13 +350,10 @@ def apply_state():
                 wrapped = _make_fast_cached_wrapper(orig_fn, caches, maxsize=maxsize, key_fn=key_fn, prefer_native=want_native)
                 cached_cnt += 1
 
+            new_desc = classmethod(wrapped) if is_cm else (staticmethod(wrapped) if is_sm else wrapped)
             try:
-                if is_cm:
-                    setattr(owner, attr_name, classmethod(wrapped))
-                elif is_sm:
-                    setattr(owner, attr_name, staticmethod(wrapped))
-                else:
-                    setattr(owner, attr_name, wrapped)
+                setattr(owner, attr_name, new_desc)
+                _INSTALLED_DESCS[slot_key] = new_desc
             except TypeError:
                 # Cython cdef 不可变扩展类型安全跳过
                 continue
@@ -336,10 +370,20 @@ def restore_orig_tests():
     global _ACTIVE_MODE
     for owner, attr_name, orig_desc, is_cm, is_sm, _, _, _, _ in _PATCH_TARGETS:
         try:
+            if _is_hotpath_owned(owner, attr_name):
+                continue
+            slot_key = (id(owner), attr_name)
+            installed_desc = _INSTALLED_DESCS.get(slot_key, _MISSING)
+            if installed_desc is _MISSING:
+                continue
+            if _get_raw_owner_attr(owner, attr_name) is not installed_desc:
+                # 槽位已被后加载第三方 Mod 接管/包裹：跳过 setattr，保护外部 Mod 钩子链完整！
+                continue
             fn_obj = orig_desc.__func__ if (is_cm or is_sm) else orig_desc
             if hasattr(fn_obj, "cache") and hasattr(fn_obj.cache, "clear"):
                 fn_obj.cache.clear()
             setattr(owner, attr_name, orig_desc)
+            _INSTALLED_DESCS.pop(slot_key, None)
         except Exception:
             pass
     _ACTIVE_MODE = "OFF"
@@ -366,7 +410,7 @@ def _should_block_clear_all_caches():
 
 
 def install():
-    global _INSTALLED
+    global _INSTALLED, _OUR_CLEAR_ALL_CACHES
     if _INSTALLED:
         return
     _INSTALLED = True
@@ -387,6 +431,8 @@ def install():
             return orig_clear(force=force)
 
         _l1_clear_all_caches._simturbo_l1_wrapped = True
+        _l1_clear_all_caches._simturbo_l1_orig = orig_clear
+        _OUR_CLEAR_ALL_CACHES = _l1_clear_all_caches
         caches.clear_all_caches = _l1_clear_all_caches
 
     orig_tt = TooltipComponent.update_object_tooltip
@@ -401,7 +447,8 @@ def install():
                 _IN_TOOLTIP_DEPTH -= 1
 
         _wrapped_update_object_tooltip._simturbo_l1_tt = True
-        TooltipComponent.update_object_tooltip = _wrapped_update_object_tooltip
+        # 同步刷新 @componentmethod_with_fallback 宿主类导出转发，覆盖全部 obj.update_object_tooltip() 调用
+        patch_component_method(TooltipComponent, "update_object_tooltip", _wrapped_update_object_tooltip)
 
     orig_spinup = getattr(Zone, "do_zone_spin_up", None)
     if orig_spinup is not None and not getattr(orig_spinup, "_simturbo_l1_cache_sync", False):

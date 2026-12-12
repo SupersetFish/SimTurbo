@@ -8,6 +8,7 @@ import cProfile
 import functools
 import io
 import pstats
+import sys
 import time
 
 from simturbo_profiler.metrics import STORE, write_report_file
@@ -15,6 +16,10 @@ from simturbo_profiler.metrics import STORE, write_report_file
 _INSTALLED = False
 _AUTO_FLUSH_INTERVAL_SEC = 180.0
 _COUNTER_TICK = 0
+_OUR_OBJECTS_TO_SCORE_WRAPPER = None
+_OUR_BROADCASTER_UPDATE_WRAPPER = None
+_OUR_CLEAR_ALL_CACHES = None
+_MOTIVES_UNSET = object()
 
 
 def _wrap_method(cls, attr_name, wrapper_factory):
@@ -109,8 +114,61 @@ def _refresh_lot_counts(services_mod, zone_obj):
         pass
 
 
+def _wrap_objects_to_score(orig):
+    """
+    统计 AutonomyRequest.objects_to_score_gen 真实枚举耗时（分段计时排除 yield 期间消费者耗时）
+    与剪枝前后物体计数；支持 L0/L1 任意加载顺序且零实例属性污染。
+    """
+    @functools.wraps(orig)
+    def wrapper(self, motives=_MOTIVES_UNSET):
+        gen = orig(self) if motives is _MOTIVES_UNSET else orig(self, motives)
+        it = iter(gen)
+        count = 0
+        total_ms = 0.0
+        try:
+            while True:
+                t0 = time.perf_counter()
+                try:
+                    obj = next(it)
+                except StopIteration:
+                    total_ms += (time.perf_counter() - t0) * 1000.0
+                    break
+                except BaseException:
+                    total_ms += (time.perf_counter() - t0) * 1000.0
+                    raise
+                total_ms += (time.perf_counter() - t0) * 1000.0
+                count += 1
+                yield obj
+        finally:
+            if hasattr(gen, "close"):
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+            STORE.add_frame_subsys("Autonomy.objects_to_score", total_ms)
+            raw = count
+            pruner_mod = sys.modules.get("simturbo_l1.autonomy_pruner")
+            consume_fn = getattr(pruner_mod, "consume_last_raw_count", None) if pruner_mod is not None else None
+            if callable(consume_fn):
+                raw = consume_fn(self, count)
+            STORE.current.record_autonomy_objects(raw, count)
+    return wrapper
+
+
+def _wrap_broadcaster_update(orig):
+    """BroadcasterService._update 计时包装工厂（独立为模块级函数以支持 L0/L1 任意加载顺序协同重包）。"""
+    @functools.wraps(orig)
+    def wrapper(*args, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            STORE.add_frame_subsys("Broadcaster._update", (time.perf_counter() - t0) * 1000.0)
+    return wrapper
+
+
 def install_hooks():
-    global _INSTALLED
+    global _INSTALLED, _OUR_OBJECTS_TO_SCORE_WRAPPER, _OUR_BROADCASTER_UPDATE_WRAPPER, _OUR_CLEAR_ALL_CACHES
     if _INSTALLED:
         return
     _INSTALLED = True
@@ -192,7 +250,8 @@ def install_hooks():
             return wrapper
         return _factory
 
-    _wrap_method(BroadcasterService, "_update", _make_timed_wrapper("Broadcaster._update"))
+    if _wrap_method(BroadcasterService, "_update", _wrap_broadcaster_update):
+        _OUR_BROADCASTER_UPDATE_WRAPPER = BroadcasterService._update
     _wrap_method(PostureGraphService, "get_segmented_paths", _make_timed_wrapper("PostureGraph.segmented_paths"))
     _wrap_method(SituationManager, "update", _make_timed_wrapper("SituationManager.update"))
     _wrap_method(SimFilterService, "update", _make_timed_wrapper("SimFilterService.update"))
@@ -239,46 +298,37 @@ def install_hooks():
 
     _wrap_method(FullAutonomy, "_run_gen", _wrap_full_autonomy_run_gen)
 
-    # 5. AutonomyRequest.objects_to_score_gen - 统计每次自主请求扫了多少物体
-    def _wrap_objects_to_score(orig):
-        @functools.wraps(orig)
-        def wrapper(self, motives):
-            t0 = time.perf_counter()
-            count = 0
-            try:
-                for obj in orig(self, motives):
-                    count += 1
-                    yield obj
-            finally:
-                dt_ms = (time.perf_counter() - t0) * 1000.0
-                STORE.add_frame_subsys("Autonomy.objects_to_score", dt_ms)
-                # 如果 L1 剪枝器已回写 raw_count，则使用其 raw_count，否则 raw=count
-                raw = getattr(self, "_simturbo_last_raw_count", count)
-                if hasattr(self, "_simturbo_last_raw_count"):
-                    try:
-                        delattr(self, "_simturbo_last_raw_count")
-                    except Exception:
-                        pass
-                STORE.current.record_autonomy_objects(raw, count)
-        return wrapper
+    # 5. AutonomyRequest.objects_to_score_gen - 统计每次自主请求扫了多少物体（分段计时排除 yield 挂起）
+    if _wrap_method(AutonomyRequest, "objects_to_score_gen", _wrap_objects_to_score):
+        _OUR_OBJECTS_TO_SCORE_WRAPPER = AutonomyRequest.objects_to_score_gen
 
-    _wrap_method(AutonomyRequest, "objects_to_score_gen", _wrap_objects_to_score)
-
-    # 6. caches.clear_all_caches - 统计全局缓存核爆频率与 Top 调用者
+    # 6. caches.clear_all_caches - 统计全局缓存核爆频率（严格按身份比对解包 L1，绝不丢弃第三方 @functools.wraps 钩子）
     orig_clear = caches.clear_all_caches
     if not getattr(orig_clear, "_simturbo_prof_wrapped", False):
-        @functools.wraps(orig_clear)
+        cache_mod = sys.modules.get("simturbo_l1.cache_accel")
+        our_l1_clear = getattr(cache_mod, "_OUR_CLEAR_ALL_CACHES", None) if cache_mod is not None else None
+        if our_l1_clear is not None and orig_clear is our_l1_clear:
+            real_clear = getattr(orig_clear, "_simturbo_l1_orig", orig_clear)
+            run_blocker_here = True
+        else:
+            real_clear = orig_clear
+            # 若 L1 包装器已在内层（中间夹了第三方 Mod），由内层 L1 执行拦截，外层绝不绕过第三方 Mod 或重复拦截
+            run_blocker_here = (our_l1_clear is None)
+
+        @functools.wraps(real_clear)
         def _prof_clear_all_caches(force=False):
             # 允许 L1 cache_accel 注册一个轻量拦截钩子
-            blocker = getattr(caches, "_simturbo_clear_blocker", None)
-            if blocker is not None and not force and blocker():
-                STORE.current.record_cache_clear(force=False, blocked=True)
-                return
+            if run_blocker_here:
+                blocker = getattr(caches, "_simturbo_clear_blocker", None)
+                if blocker is not None and not force and blocker():
+                    STORE.current.record_cache_clear(force=False, blocked=True)
+                    return
             STORE.current.record_cache_clear(force=bool(force), blocked=False)
-            return orig_clear(force=force)
+            return real_clear(force=force)
 
         _prof_clear_all_caches._simturbo_prof_wrapped = True
-        _prof_clear_all_caches._simturbo_prof_orig = orig_clear
+        _prof_clear_all_caches._simturbo_prof_orig = real_clear
+        _OUR_CLEAR_ALL_CACHES = _prof_clear_all_caches
         caches.clear_all_caches = _prof_clear_all_caches
 
     # 7. 进程正常退出时强制落盘一次

@@ -1,5 +1,6 @@
 module;
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,13 +15,85 @@ import BBXY.SimTurbo.CPythonAbi;
 export namespace BBXY::SimTurbo
 {
 /**
+ * @brief 图搜索代价三态类别（严格区分精确整数、双精度浮点与任意 Python 代价对象，兼顾零分配与 Decimal/大整数精确语义）。
+ */
+enum class CostKind : std::uint8_t
+{
+    ExactInt = 0,
+    ExactFloat = 1,
+    Object = 2
+};
+
+/** @brief 精确整数快路径绝对值上限（2^52：任意两数之和 <= 2^53，既不溢出 int64 亦无损转 double 比较）。 */
+inline constexpr std::int64_t safeExactIntLimit { std::int64_t { 1 } << 52 };
+
+/**
+ * @brief 将 Python 代价对象分类为 ExactInt / ExactFloat / Object（零异常残留）。
+ */
+inline auto ClassifyCost(
+    PyObjectPtr obj,
+    CostKind& outKind,
+    std::int64_t& outInt,
+    double& outFloat
+) noexcept -> void
+{
+    if (obj != nullptr)
+    {
+        if (obj->obType == &PyFloat_Type)
+        {
+            outKind = CostKind::ExactFloat;
+            outInt = 0;
+            outFloat = reinterpret_cast<RawPtr<const PyFloatObject>>(obj)->obFval;
+            return;
+        }
+        if (obj->obType == &PyLong_Type)
+        {
+            const auto v { PyLong_AsLongLong(obj) };
+            if (v == -1 && PyErr_Occurred() != nullptr)
+            {
+                PyErr_Clear();
+            }
+            else if (v >= -safeExactIntLimit && v <= safeExactIntLimit)
+            {
+                outKind = CostKind::ExactInt;
+                outInt = static_cast<std::int64_t>(v);
+                outFloat = 0.0;
+                return;
+            }
+        }
+    }
+    outKind = CostKind::Object;
+    outInt = 0;
+    outFloat = 0.0;
+}
+
+/**
+ * @brief 按精确类别将代价物化为 Python 对象（ExactInt -> PyLong，ExactFloat -> PyFloat，Object -> Borrow）。
+ */
+[[nodiscard]] inline auto MaterializeCost(
+    CostKind kind,
+    std::int64_t intVal,
+    double floatVal,
+    PyObjectPtr objPtr
+) noexcept -> PyRef
+{
+    if (kind == CostKind::ExactInt)
+        return PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(intVal)));
+    if (kind == CostKind::ExactFloat)
+        return PyRef::Adopt(PyFloat_FromDouble(floatVal));
+    return PyRef::Borrow(objPtr);
+}
+
+/**
  * @brief C++23 原生 A* / Dijkstra 优先队列条目（零 QueueEntry Python 对象分配）。
  */
 struct GraphHeapEntry
 {
-    /** @brief 双精度启发式总代价 f = g + h（当 hasNumericF 为真时有效）。 */
-    double fCost {};
-    /** @brief 非数值代价对象兜底引用（极少数自定义代价类型时拥有 1 个引用，常规为 nullptr）。 */
+    /** @brief 双精度启发式总代价 f = g + h（当 fKind == ExactFloat 时有效）。 */
+    double fFloat {};
+    /** @brief 精确整数启发式总代价（当 fKind == ExactInt 时有效）。 */
+    std::int64_t fInt {};
+    /** @brief 通用 Python 代价对象兜底引用（当 fKind == Object 时拥有 1 个引用，否则 nullptr）。 */
     PyObjectPtr fObj {};
     /** @brief 入堆单调序号，保证相等代价时稳定有序。 */
     std::uint64_t order {};
@@ -28,8 +101,34 @@ struct GraphHeapEntry
     PyObjectPtr item {};
     /** @brief 是否为已构造的终点 Path 对象。 */
     bool isPath {};
-    /** @brief 是否采用零分配双精度浮点比较快路径。 */
-    bool hasNumericF { true };
+    /** @brief 当前总代价的精确三态类别。 */
+    CostKind fKind { CostKind::ExactFloat };
+};
+
+/**
+ * @brief 检测三态代价或已物化 Python 浮点对象是否为 IEEE 754 NaN。
+ * @param kind 三态类别。
+ * @param fVal 原始双精度值（ExactFloat 时有效）。
+ * @param obj 已物化的 Python 对象（Object 时检查 float 子类）。
+ * @returns 为浮点 NaN 返回 true。
+ */
+[[nodiscard]] inline auto IsFloatNan(CostKind kind, double fVal, PyObjectPtr obj) noexcept -> bool
+{
+    if (kind == CostKind::ExactFloat)
+        return std::isnan(fVal);
+    if (kind == CostKind::Object && obj != nullptr && PyType_IsSubtype(obj->obType, &PyFloat_Type) != 0)
+        return std::isnan(reinterpret_cast<RawPtr<PyFloatObject>>(obj)->obFval);
+    return false;
+}
+
+/**
+ * @brief 迭代器执行期重入保护守卫（同时覆盖构造期建堆与迭代期推进）。
+ */
+struct ShortestPathRunningGuard final
+{
+    bool& flag;
+    explicit ShortestPathRunningGuard(bool& f) noexcept : flag { f } { flag = true; }
+    ~ShortestPathRunningGuard() noexcept { flag = false; }
 };
 
 /**
@@ -45,20 +144,29 @@ struct GraphHeapEntry
     bool& outError
 ) noexcept -> bool
 {
-    if (lhs.hasNumericF && rhs.hasNumericF)
+    if (lhs.fKind == CostKind::ExactInt && rhs.fKind == CostKind::ExactInt)
     {
-        // NaN 严格全序化：所有有限值严格小于 NaN，同为 NaN 时按入堆序号破平
-        const auto lNan { std::isnan(lhs.fCost) };
-        const auto rNan { std::isnan(rhs.fCost) };
-        if (lNan != rNan)
-            return rNan;
-        if (!lNan && lhs.fCost != rhs.fCost)
-            return lhs.fCost < rhs.fCost;
+        if (lhs.fInt != rhs.fInt)
+            return lhs.fInt < rhs.fInt;
         return lhs.order < rhs.order;
     }
 
-    auto lhsObjRef { lhs.hasNumericF ? PyRef::Adopt(PyFloat_FromDouble(lhs.fCost)) : PyRef::Borrow(lhs.fObj) };
-    auto rhsObjRef { rhs.hasNumericF ? PyRef::Adopt(PyFloat_FromDouble(rhs.fCost)) : PyRef::Borrow(rhs.fObj) };
+    if (lhs.fKind != CostKind::Object && rhs.fKind != CostKind::Object)
+    {
+        // ExactInt 满足 |v| <= 2^52，转 double 精确无损；NaN 严格全序化置于末尾
+        const auto lVal { lhs.fKind == CostKind::ExactFloat ? lhs.fFloat : static_cast<double>(lhs.fInt) };
+        const auto rVal { rhs.fKind == CostKind::ExactFloat ? rhs.fFloat : static_cast<double>(rhs.fInt) };
+        const auto lNan { std::isnan(lVal) };
+        const auto rNan { std::isnan(rVal) };
+        if (lNan != rNan)
+            return rNan;
+        if (!lNan && lVal != rVal)
+            return lVal < rVal;
+        return lhs.order < rhs.order;
+    }
+
+    auto lhsObjRef { MaterializeCost(lhs.fKind, lhs.fInt, lhs.fFloat, lhs.fObj) };
+    auto rhsObjRef { MaterializeCost(rhs.fKind, rhs.fInt, rhs.fFloat, rhs.fObj) };
     if (!lhsObjRef || !rhsObjRef)
     {
         outError = true;
@@ -82,6 +190,11 @@ struct GraphHeapEntry
     }
     if (gt != 0)
         return false;
+    // 在双方可比较且互不小于之后，将 float / float 子类 NaN 严格全序化置于末尾，杜绝与 Object(大整数/bool) 形成比较环
+    const auto lNan { IsFloatNan(lhs.fKind, lhs.fFloat, lhsObjRef.Get()) };
+    const auto rNan { IsFloatNan(rhs.fKind, rhs.fFloat, rhsObjRef.Get()) };
+    if (lNan != rNan)
+        return rNan;
     return lhs.order < rhs.order;
 }
 
@@ -92,20 +205,19 @@ struct ShortestPathState
 {
     /** @brief 连续内存二叉最小堆。 */
     std::vector<GraphHeapEntry> heap {};
-    /** @brief 回溯路径节点临时缓冲（复用避免重复堆分配）。 */
-    std::vector<PyObjectPtr> backtrackBuf {};
     /** @brief 单调递增入堆序号。 */
     std::uint64_t nextOrder {};
 
-    /** @brief 析构时精确释放堆中残余的全部 Python 引用，保证 0 泄漏。 */
+    /** @brief 析构时按安全快照顺序释放堆中残余的全部 Python 引用，彻底防止回调重入 UAF。 */
     ~ShortestPathState() noexcept
     {
-        for (auto& entry : heap)
-        {
-            PyDecRef(entry.item);
-            PyDecRef(entry.fObj);
-        }
+        auto localHeap { std::move(heap) };
         heap.clear();
+        for (auto& entry : localHeap)
+        {
+            PyClear(entry.item);
+            PyClear(entry.fObj);
+        }
     }
 
     /**
@@ -231,43 +343,56 @@ struct FastShortestPathIterObject
 };
 
 /**
- * @brief 将两个 Python 代价相加（优先零分配 double 快路径，非数值无缝回退 PyNumber_Add）。
- * @param aNum a 是否为数值。
- * @param aVal a 的双精度值。
- * @param aObj a 的原始对象。
- * @param bObj b 的原始对象（可为 nullptr，表示使用默认数值 bDefault）。
- * @param bDefault 当 bObj 为 nullptr 时使用的默认增量。
- * @param outNum 输出结果是否为数值。
- * @param outVal 输出双精度结果。
- * @param outObj 当结果为非数值时写入新引用。
- * @returns 无异常返回 true。
+ * @brief 将两个 Python 代价相加（三态精确保留 int / float / 自定义对象类型，零分配高速路径 + 完整大整数/Decimal 兼容）。
  */
 [[nodiscard]] inline auto AddCosts(
-    bool aNum,
-    double aVal,
+    CostKind aKind,
+    std::int64_t aInt,
+    double aFloat,
     PyObjectPtr aObj,
     PyObjectPtr bObj,
-    double bDefault,
-    bool& outNum,
-    double& outVal,
+    std::int64_t bDefaultInt,
+    CostKind& outKind,
+    std::int64_t& outInt,
+    double& outFloat,
     PyRef& outObj
 ) noexcept -> bool
 {
-    auto bVal { bDefault };
-    auto bNum { true };
+    CostKind bKind { CostKind::ExactInt };
+    std::int64_t bInt { bDefaultInt };
+    double bFloat {};
     if (bObj != nullptr)
-        bNum = TryFastExtractDouble(bObj, bVal);
+        ClassifyCost(bObj, bKind, bInt, bFloat);
 
-    if (aNum && bNum)
+    if (aKind == CostKind::ExactInt && bKind == CostKind::ExactInt)
     {
-        outNum = true;
-        outVal = aVal + bVal;
+        const auto sum { aInt + bInt };
+        if (sum >= -safeExactIntLimit && sum <= safeExactIntLimit)
+        {
+            outKind = CostKind::ExactInt;
+            outInt = sum;
+            outFloat = 0.0;
+            outObj.Reset();
+            return true;
+        }
+    }
+    else if (aKind != CostKind::Object && bKind != CostKind::Object)
+    {
+        const auto lVal { aKind == CostKind::ExactFloat ? aFloat : static_cast<double>(aInt) };
+        const auto rVal { bKind == CostKind::ExactFloat ? bFloat : static_cast<double>(bInt) };
+        outKind = CostKind::ExactFloat;
+        outInt = 0;
+        outFloat = lVal + rVal;
         outObj.Reset();
         return true;
     }
 
-    auto aRef { aObj != nullptr ? PyRef::Borrow(aObj) : PyRef::Adopt(PyFloat_FromDouble(aVal)) };
-    auto bRef { bObj != nullptr ? PyRef::Borrow(bObj) : PyRef::Adopt(PyFloat_FromDouble(bDefault)) };
+    auto aRef { aObj != nullptr ? PyRef::Borrow(aObj) : MaterializeCost(aKind, aInt, aFloat, nullptr) };
+    auto bRef {
+        bObj != nullptr
+            ? PyRef::Borrow(bObj)
+            : PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(bDefaultInt)))
+    };
     if (!aRef || !bRef)
         return false;
 
@@ -275,38 +400,31 @@ struct FastShortestPathIterObject
     if (!sumRef)
         return false;
 
-    double sumDouble {};
-    if (TryFastExtractDouble(sumRef.Get(), sumDouble))
-    {
-        outNum = true;
-        outVal = sumDouble;
+    CostKind resKind {};
+    std::int64_t resInt {};
+    double resFloat {};
+    ClassifyCost(sumRef.Get(), resKind, resInt, resFloat);
+    outKind = resKind;
+    outInt = resInt;
+    outFloat = resFloat;
+    if (resKind == CostKind::Object)
+        outObj = std::move(sumRef);
+    else
         outObj.Reset();
-        return true;
-    }
-
-    outNum = false;
-    outVal = 0.0;
-    outObj = std::move(sumRef);
     return true;
 }
 
 /**
  * @brief 计算节点启发式代价并构造堆条目压入最小堆。
- * @param self 迭代器对象。
- * @param itemObj 节点或 Path 对象（借用，内部会 PyIncRef）。
- * @param isPath 是否为 Path。
- * @param gNum g 是否为双精度数值。
- * @param gVal g 的双精度值。
- * @param gObj g 的对象引用（非数值时非空）。
- * @returns 无异常返回 true。
  */
 [[nodiscard]] inline auto PushWithHeuristic(
     RawPtr<FastShortestPathIterObject> self,
     PyObjectPtr itemObj,
     PyObjectPtr heuristicNode,
     bool isPath,
-    bool gNum,
-    double gVal,
+    CostKind gKind,
+    std::int64_t gInt,
+    double gFloat,
     PyObjectPtr gObj
 ) noexcept -> bool
 {
@@ -318,20 +436,22 @@ struct FastShortestPathIterObject
             return false;
     }
 
-    auto fNum { true };
-    auto fVal { 0.0 };
+    CostKind fKind { CostKind::ExactInt };
+    std::int64_t fInt {};
+    double fFloat {};
     PyRef fObj {};
-    if (!AddCosts(gNum, gVal, gObj, hRef.Get(), 0.0, fNum, fVal, fObj))
+    if (!AddCosts(gKind, gInt, gFloat, gObj, hRef.Get(), 0, fKind, fInt, fFloat, fObj))
         return false;
 
     GraphHeapEntry entry {};
-    entry.fCost = fVal;
-    entry.fObj = fNum ? nullptr : fObj.Release();
+    entry.fFloat = fFloat;
+    entry.fInt = fInt;
+    entry.fObj = (fKind == CostKind::Object) ? fObj.Release() : nullptr;
     entry.order = self->state->nextOrder++;
     entry.item = itemObj;
     PyIncRef(itemObj);
     entry.isPath = isPath;
-    entry.hasNumericF = fNum;
+    entry.fKind = fKind;
 
     if (!self->state->Push(entry))
     {
@@ -354,13 +474,13 @@ struct FastShortestPathIterObject
     PyObjectPtr costObj
 ) -> PyObjectPtr
 {
-    auto& buf { self->state->backtrackBuf };
-    buf.clear();
-    buf.push_back(goalNode);
+    std::vector<PyRef> pathNodes {};
+    pathNodes.reserve(32);
+    pathNodes.push_back(PyRef::Borrow(goalNode));
 
     const auto maxSteps { static_cast<std::size_t>(std::max<PySsize>(PyDict_Size(self->prevMap), 0)) + 1 };
-    auto* curr { goalNode };
-    while (buf.size() <= maxSteps)
+    auto* curr { pathNodes.back().Get() };
+    while (pathNodes.size() <= maxSteps)
     {
         auto* prev { PyDict_GetItemWithError(self->prevMap, curr) };
         if (prev == nullptr)
@@ -369,21 +489,18 @@ struct FastShortestPathIterObject
                 return nullptr;
             break;
         }
-        buf.push_back(prev);
-        curr = prev;
+        auto prevHold { PyRef::Borrow(prev) };
+        curr = prevHold.Get();
+        pathNodes.push_back(std::move(prevHold));
     }
 
-    const auto count { static_cast<PySsize>(buf.size()) };
+    const auto count { static_cast<PySsize>(pathNodes.size()) };
     auto listRef { PyRef::Adopt(PyList_New(count)) };
     if (!listRef)
         return nullptr;
 
     for (PySsize i {}; i < count; ++i)
-    {
-        auto* node { buf[static_cast<std::size_t>(count - 1 - i)] };
-        PyIncRef(node);
-        PyList_SetItem(listRef.Get(), i, node);
-    }
+        PyList_SetItem(listRef.Get(), i, pathNodes[static_cast<std::size_t>(count - 1 - i)].Release());
 
     return PyObject_CallFunctionObjArgs(self->pathCls, listRef.Get(), costObj, nullptr);
 }
@@ -400,8 +517,8 @@ struct FastShortestPathIterObject
         return nullptr;
     }
     self->exhausted = true;
-    delete self->state;
-    self->state = nullptr;
+    auto* oldState { std::exchange(self->state, nullptr) };
+    delete oldState;
     return ReturnPyNone();
 }
 
@@ -412,13 +529,43 @@ inline PyMethodDef fastShortestPathMethods[] {
 };
 
 /**
- * @brief FastShortestPathIter 析构函数：遵循 Py_CLEAR 顺序严格释放全部 Python 引用与 C++ 状态对象。
+ * @brief FastShortestPathIter 循环 GC 遍历槽，向 CPython GC 暴露所有内部 Python 对象与堆条目引用。
  */
-auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
+[[nodiscard]] auto FastShortestPathIterTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastShortestPathIterObject>>(selfObj) };
-    delete self->state;
-    self->state = nullptr;
+    if (const auto r { PyVisit(self->isDestFn, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->getNeighborsFn, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->costFn, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->heuristicFn, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->pathCls, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->minCosts, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->prevMap, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->visitedSet, visit, arg) }; r != 0) return r;
+    if (self->state != nullptr)
+    {
+        for (const auto& entry : self->state->heap)
+        {
+            if (const auto r { PyVisit(entry.item, visit, arg) }; r != 0) return r;
+            if (const auto r { PyVisit(entry.fObj, visit, arg) }; r != 0) return r;
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief FastShortestPathIter 循环 GC 清理槽，打破可能由闭包或节点回调构成的强引用环。
+ */
+[[nodiscard]] auto FastShortestPathIterClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastShortestPathIterObject>>(selfObj) };
+    self->exhausted = true;
+    auto* oldState { std::exchange(self->state, nullptr) };
+    delete oldState;
     PyClear(self->isDestFn);
     PyClear(self->getNeighborsFn);
     PyClear(self->costFn);
@@ -427,7 +574,17 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
     PyClear(self->minCosts);
     PyClear(self->prevMap);
     PyClear(self->visitedSet);
-    PyObject_Free(selfObj);
+    return 0;
+}
+
+/**
+ * @brief FastShortestPathIter 析构函数：先移出 GC 追踪再按 Py_CLEAR 顺序严格释放全部资源。
+ */
+auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastShortestPathIterClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /**
@@ -444,23 +601,16 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
     if (self->exhausted || self->state == nullptr)
         return nullptr;
 
-    struct RunningGuard final
-    {
-        bool& flag;
-        explicit RunningGuard(bool& f) noexcept : flag { f } { flag = true; }
-        ~RunningGuard() noexcept { flag = false; }
-    };
-    RunningGuard runGuard { self->running };
+    ShortestPathRunningGuard runGuard { self->running };
 
     try
     {
     auto* state { self->state };
-    while (!state->heap.empty())
+    while (self->iterations < self->maxIterations)
     {
-        if (self->iterations >= self->maxIterations)
+        if (state->heap.empty())
         {
             self->exhausted = true;
-            PyErr_Format(PyExc_RuntimeError, "get_shortest_path() exceeded the maximum %lld iterations.", self->maxIterations);
             return nullptr;
         }
         ++self->iterations;
@@ -495,16 +645,20 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
             return nullptr;
         }
 
-        // 3. 读取当前最小已知代价（使用 PyDict_GetItemWithError 不吞异常）
+        // 3. 读取当前最小已知代价（使用 PyDict_GetItemWithError 不吞异常，缺失时显式抛 KeyError）
         auto* currCostBorrowed { PyDict_GetItemWithError(self->minCosts, curr) };
         if (currCostBorrowed == nullptr)
         {
             self->exhausted = true;
+            if (PyErr_Occurred() == nullptr)
+                PyErr_SetString(PyExc_KeyError, "Node missing from min_costs.");
             return nullptr;
         }
         auto currCostRef { PyRef::Borrow(currCostBorrowed) };
-        double currCostVal {};
-        const auto currCostNum { TryFastExtractDouble(currCostRef.Get(), currCostVal) };
+        CostKind currCostKind {};
+        std::int64_t currCostInt {};
+        double currCostFloat {};
+        ClassifyCost(currCostRef.Get(), currCostKind, currCostInt, currCostFloat);
 
         // 4. 终点检测：匹配则回溯 Path 并重新入堆（与 EA 多路径最优排序语义 100% 一致）
         auto destRes { PyRef::Adopt(PyObject_CallFunctionObjArgs(self->isDestFn, curr, nullptr)) };
@@ -531,15 +685,16 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
                     return nullptr;
                 }
             }
-            auto totalNum { true };
-            auto totalVal { 0.0 };
+            CostKind totalKind {};
+            std::int64_t totalInt {};
+            double totalFloat {};
             PyRef totalObjRef {};
-            if (!AddCosts(currCostNum, currCostVal, currCostRef.Get(), endEdgeRef.Get(), 0.0, totalNum, totalVal, totalObjRef))
+            if (!AddCosts(currCostKind, currCostInt, currCostFloat, currCostRef.Get(), endEdgeRef.Get(), 0, totalKind, totalInt, totalFloat, totalObjRef))
             {
                 self->exhausted = true;
                 return nullptr;
             }
-            auto pathCostObj { totalNum ? PyRef::Adopt(PyFloat_FromDouble(totalVal)) : PyRef::Borrow(totalObjRef.Get()) };
+            auto pathCostObj { MaterializeCost(totalKind, totalInt, totalFloat, totalObjRef.Get()) };
             if (!pathCostObj)
             {
                 self->exhausted = true;
@@ -551,7 +706,7 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
                 self->exhausted = true;
                 return nullptr;
             }
-            if (!PushWithHeuristic(self, pathRef.Get(), curr, true, totalNum, totalVal, pathCostObj.Get()))
+            if (!PushWithHeuristic(self, pathRef.Get(), curr, true, totalKind, totalInt, totalFloat, pathCostObj.Get()))
             {
                 self->exhausted = true;
                 return nullptr;
@@ -597,10 +752,11 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
                 }
             }
 
-            auto newNum { true };
-            auto newVal { 0.0 };
+            CostKind newKind {};
+            std::int64_t newInt {};
+            double newFloat {};
             PyRef newObjRef {};
-            if (!AddCosts(currCostNum, currCostVal, currCostRef.Get(), edgeRef.Get(), 1.0, newNum, newVal, newObjRef))
+            if (!AddCosts(currCostKind, currCostInt, currCostFloat, currCostRef.Get(), edgeRef.Get(), 1, newKind, newInt, newFloat, newObjRef))
             {
                 self->exhausted = true;
                 return nullptr;
@@ -615,20 +771,31 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
             auto shouldRelax { prevMinBorrowed == nullptr };
             if (!shouldRelax)
             {
-                double prevVal {};
-                if (newNum && TryFastExtractDouble(prevMinBorrowed, prevVal))
+                // 保活借用指针，免疫 PyObject_RichCompareBool 内回调修改 minCosts 引发的 UAF
+                auto prevMinHold { PyRef::Borrow(prevMinBorrowed) };
+                CostKind prevKind {};
+                std::int64_t prevInt {};
+                double prevFloat {};
+                ClassifyCost(prevMinHold.Get(), prevKind, prevInt, prevFloat);
+                if (newKind == CostKind::ExactInt && prevKind == CostKind::ExactInt)
                 {
-                    shouldRelax = (newVal < prevVal);
+                    shouldRelax = (newInt < prevInt);
+                }
+                else if (newKind != CostKind::Object && prevKind != CostKind::Object)
+                {
+                    const auto nv { newKind == CostKind::ExactFloat ? newFloat : static_cast<double>(newInt) };
+                    const auto pv { prevKind == CostKind::ExactFloat ? prevFloat : static_cast<double>(prevInt) };
+                    shouldRelax = (nv < pv);
                 }
                 else
                 {
-                    auto newCmpObj { newNum ? PyRef::Adopt(PyFloat_FromDouble(newVal)) : PyRef::Borrow(newObjRef.Get()) };
+                    auto newCmpObj { MaterializeCost(newKind, newInt, newFloat, newObjRef.Get()) };
                     if (!newCmpObj)
                     {
                         self->exhausted = true;
                         return nullptr;
                     }
-                    const auto lt { PyObject_RichCompareBool(newCmpObj.Get(), prevMinBorrowed, pyLt) };
+                    const auto lt { PyObject_RichCompareBool(newCmpObj.Get(), prevMinHold.Get(), pyLt) };
                     if (lt < 0)
                     {
                         self->exhausted = true;
@@ -640,7 +807,7 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
 
             if (shouldRelax)
             {
-                auto storeCostObj { newNum ? PyRef::Adopt(PyFloat_FromDouble(newVal)) : PyRef::Borrow(newObjRef.Get()) };
+                auto storeCostObj { MaterializeCost(newKind, newInt, newFloat, newObjRef.Get()) };
                 if (!storeCostObj)
                 {
                     self->exhausted = true;
@@ -652,7 +819,7 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
                     self->exhausted = true;
                     return nullptr;
                 }
-                if (!PushWithHeuristic(self, succ, succ, false, newNum, newVal, storeCostObj.Get()))
+                if (!PushWithHeuristic(self, succ, succ, false, newKind, newInt, newFloat, storeCostObj.Get()))
                 {
                     self->exhausted = true;
                     return nullptr;
@@ -662,6 +829,7 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
     }
 
     self->exhausted = true;
+    PyErr_Format(PyExc_RuntimeError, "get_shortest_path() exceeded the maximum %lld iterations.", self->maxIterations);
     return nullptr;
     }
     catch (const std::bad_alloc&)
@@ -683,9 +851,9 @@ inline PyTypeObject FastShortestPathIterType {
     nullptr, nullptr, nullptr, nullptr,
     nullptr,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "BBXY C++23 native A* / Dijkstra shortest_path_gen iterator.",
-    nullptr, nullptr, nullptr,
+    FastShortestPathIterTraverse, FastShortestPathIterClear, nullptr,
     0,
     PyObject_SelfIter,
     FastShortestPathIterNext,
@@ -751,7 +919,8 @@ inline PyTypeObject FastShortestPathIterType {
     self->state = new (std::nothrow) ShortestPathState {};
     self->maxIterations = maxIterations;
     self->iterations = 0;
-    self->exhausted = false;
+    // 构造完全成功前保持 exhausted = true，防止回调经 gc.get_objects() 留存构造失败的半成品堆继续被迭代
+    self->exhausted = true;
     self->running = false;
 
     if (self->minCosts == nullptr || self->prevMap == nullptr || self->visitedSet == nullptr || self->state == nullptr)
@@ -762,7 +931,10 @@ inline PyTypeObject FastShortestPathIterType {
     }
 
     self->state->heap.reserve(128);
-    self->state->backtrackBuf.reserve(32);
+
+    // 构造期亦启用重入守卫：防止用户回调经 gc.get_objects() 获取半成品迭代器并调用 close()/next() 引发 UAF 或并发破坏
+    // 声明顺序位于 objRef 之后，确保任意异常退出时先恢复 running=false 再由 objRef 析构安全释放 self
+    ShortestPathRunningGuard initRunGuard { self->running };
 
     // 填充初始起点集合并建堆（先将 sources 完整快照入私有 minCosts，防止回调中途修改外部字典引发 UAF）
     const auto isDict { PyObject_IsInstance(sources, reinterpret_cast<PyObjectPtr>(&PyDict_Type)) };
@@ -773,28 +945,24 @@ inline PyTypeObject FastShortestPathIterType {
     {
         if (sources->obType == &PyDict_Type)
         {
+            // 先拷贝 sources 快照，防止 PyDict_SetItem 内 __hash__/__eq__ 回调修改外部字典导致游标 UAF
+            auto snapSourcesRef { PyRef::Adopt(PyDict_Copy(sources)) };
+            if (!snapSourcesRef)
+                return nullptr;
             PySsize pos {};
             PyObjectPtr key {};
             PyObjectPtr val {};
-            while (PyDict_Next(sources, &pos, &key, &val) != 0)
-            {
-                if (PyDict_SetItem(self->minCosts, key, val) != 0)
-                    return nullptr;
-            }
-            pos = 0;
-            while (PyDict_Next(self->minCosts, &pos, &key, &val) != 0)
+            while (PyDict_Next(snapSourcesRef.Get(), &pos, &key, &val) != 0)
             {
                 auto kHold { PyRef::Borrow(key) };
                 auto vHold { PyRef::Borrow(val) };
-                double cVal {};
-                const auto cNum { TryFastExtractDouble(vHold.Get(), cVal) };
-                if (!PushWithHeuristic(self, kHold.Get(), kHold.Get(), false, cNum, cVal, vHold.Get()))
+                if (PyDict_SetItem(self->minCosts, kHold.Get(), vHold.Get()) != 0)
                     return nullptr;
             }
         }
         else
         {
-            // dict 子类兼容路径
+            // dict 子类兼容路径（两阶段：先完整消费 items() 落入私有 minCosts，兼容任意 2 元素序列，再统一建堆）
             auto itemsRef { PyRef::Adopt(PyObject_CallMethod(sources, "items", nullptr)) };
             if (!itemsRef)
                 return nullptr;
@@ -810,20 +978,79 @@ inline PyTypeObject FastShortestPathIterType {
                         return nullptr;
                     break;
                 }
-                if (pairRef.Get()->obType != &PyTuple_Type || PyTuple_Size(pairRef.Get()) != 2)
+                PyRef kHold {};
+                PyRef vHold {};
+                auto* pObj { pairRef.Get() };
+                if (pObj->obType == &PyTuple_Type)
                 {
-                    PyErr_SetString(PyExc_ValueError, "Expected (source, cost) pairs from sources.items().");
-                    return nullptr;
+                    if (PyTuple_Size(pObj) != 2)
+                    {
+                        PyErr_SetString(PyExc_ValueError, "Expected 2-item (source, cost) pairs from sources.items().");
+                        return nullptr;
+                    }
+                    kHold = PyRef::Borrow(PyTuple_GetItem(pObj, 0));
+                    vHold = PyRef::Borrow(PyTuple_GetItem(pObj, 1));
                 }
-                auto* key { PyTuple_GetItem(pairRef.Get(), 0) };
-                auto* val { PyTuple_GetItem(pairRef.Get(), 1) };
-                if (PyDict_SetItem(self->minCosts, key, val) != 0)
-                    return nullptr;
-                double cVal {};
-                const auto cNum { TryFastExtractDouble(val, cVal) };
-                if (!PushWithHeuristic(self, key, key, false, cNum, cVal, val))
+                else if (pObj->obType == &PyList_Type)
+                {
+                    if (PyList_Size(pObj) != 2)
+                    {
+                        PyErr_SetString(PyExc_ValueError, "Expected 2-item (source, cost) pairs from sources.items().");
+                        return nullptr;
+                    }
+                    auto* kItem { PyList_GetItem(pObj, 0) };
+                    auto* vItem { PyList_GetItem(pObj, 1) };
+                    if (kItem == nullptr || vItem == nullptr)
+                        return nullptr;
+                    kHold = PyRef::Borrow(kItem);
+                    vHold = PyRef::Borrow(vItem);
+                }
+                else
+                {
+                    auto pairIter { PyRef::Adopt(PyObject_GetIter(pObj)) };
+                    if (!pairIter)
+                        return nullptr;
+                    kHold = PyRef::Adopt(PyIter_Next(pairIter.Get()));
+                    if (!kHold)
+                    {
+                        if (PyErr_Occurred() == nullptr)
+                            PyErr_SetString(PyExc_ValueError, "Expected 2-item (source, cost) pairs from sources.items().");
+                        return nullptr;
+                    }
+                    vHold = PyRef::Adopt(PyIter_Next(pairIter.Get()));
+                    if (!vHold)
+                    {
+                        if (PyErr_Occurred() == nullptr)
+                            PyErr_SetString(PyExc_ValueError, "Expected 2-item (source, cost) pairs from sources.items().");
+                        return nullptr;
+                    }
+                    auto extra { PyRef::Adopt(PyIter_Next(pairIter.Get())) };
+                    if (extra || PyErr_Occurred() != nullptr)
+                    {
+                        if (PyErr_Occurred() == nullptr)
+                            PyErr_SetString(PyExc_ValueError, "Expected 2-item (source, cost) pairs from sources.items().");
+                        return nullptr;
+                    }
+                }
+                if (PyDict_SetItem(self->minCosts, kHold.Get(), vHold.Get()) != 0)
                     return nullptr;
             }
+        }
+
+        // 第二阶段：从私有去重快照 self->minCosts 统一调用 heuristicFn 并建堆（免疫回调变异外部字典）
+        PySsize pos {};
+        PyObjectPtr key {};
+        PyObjectPtr val {};
+        while (PyDict_Next(self->minCosts, &pos, &key, &val) != 0)
+        {
+            auto kHold { PyRef::Borrow(key) };
+            auto vHold { PyRef::Borrow(val) };
+            CostKind cKind {};
+            std::int64_t cInt {};
+            double cFloat {};
+            ClassifyCost(vHold.Get(), cKind, cInt, cFloat);
+            if (!PushWithHeuristic(self, kHold.Get(), kHold.Get(), false, cKind, cInt, cFloat, vHold.Get()))
+                return nullptr;
         }
     }
     else
@@ -846,17 +1073,20 @@ inline PyTypeObject FastShortestPathIterType {
             if (PyDict_SetItem(self->minCosts, srcRef.Get(), zeroRef.Get()) != 0)
                 return nullptr;
         }
-        // 遵循 EA 语义：对去重后的 min_costs.items() 建初始堆
+        // 遵循 EA 语义：对去重后的 min_costs.items() 建初始堆（跨回调保活借用引用，保留 ExactInt(0) 类型）
         PySsize pos {};
         PyObjectPtr key {};
         PyObjectPtr val {};
         while (PyDict_Next(self->minCosts, &pos, &key, &val) != 0)
         {
-            if (!PushWithHeuristic(self, key, key, false, true, 0.0, val))
+            auto kHold { PyRef::Borrow(key) };
+            auto vHold { PyRef::Borrow(val) };
+            if (!PushWithHeuristic(self, kHold.Get(), kHold.Get(), false, CostKind::ExactInt, 0, 0.0, vHold.Get()))
                 return nullptr;
         }
     }
 
+    self->exhausted = false;
     return objRef.Release();
 }
 }

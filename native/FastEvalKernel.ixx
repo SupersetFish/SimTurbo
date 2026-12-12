@@ -3,6 +3,7 @@ module;
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 export module BBXY.SimTurbo.FastEvalKernel;
 
@@ -23,6 +24,8 @@ struct EvalInternedAttrs
     PyObjectPtr attrGetExpectedArgs {};
     /** @brief "get_participants" */
     PyObjectPtr attrGetParticipants {};
+    /** @brief "_get_participants_base" */
+    PyObjectPtr attrGetPartBase {};
     /** @brief "event_key" */
     PyObjectPtr attrEventKey {};
     /** @brief "_source_obj" */
@@ -65,6 +68,10 @@ struct EvalInternedAttrs
     PyObjectPtr attrCheat {};
     /** @brief "build_buy_tags" */
     PyObjectPtr attrBuildBuyTags {};
+    /** @brief "__next__" */
+    PyObjectPtr attrNext {};
+    /** @brief "__contains__" */
+    PyObjectPtr attrContains {};
     /** @brief "points" */
     PyObjectPtr attrPoints {};
     /** @brief "affordance" */
@@ -75,12 +82,45 @@ struct EvalInternedAttrs
     PyObjectPtr attrActivelyScoredMotives {};
     /** @brief "_test_event_callback_map" */
     PyObjectPtr attrTestEventCallbackMap {};
+    /** @brief "event_type" */
+    PyObjectPtr attrEventType {};
     /** @brief "custom_keys" */
     PyObjectPtr attrCustomKeys {};
+    /** @brief "inst" */
+    PyObjectPtr attrInst {};
+    /** @brief "owner" */
+    PyObjectPtr attrOwner {};
+    /** @brief "participant_type" */
+    PyObjectPtr attrParticipantType {};
+    /** @brief "self" */
+    PyObjectPtr attrSelf {};
+    /** @brief "aop" */
+    PyObjectPtr attrAop {};
     /** @brief 复用的全局空元组 ()。 */
     PyObjectPtr emptyTuple {};
     /** @brief 复用的反转测试失败原因字符串。 */
     PyObjectPtr invertedReasonStr {};
+
+    /**
+     * @brief 校验全部驻留属性键均初始化成功。
+     * @returns 全部非空返回 true。
+     */
+    [[nodiscard]] constexpr auto IsReady() const noexcept -> bool
+    {
+        return attrTestProfile != nullptr && attrExpectedKwargs != nullptr && attrGetExpectedArgs != nullptr
+            && attrGetParticipants != nullptr && attrGetPartBase != nullptr && attrEventKey != nullptr && attrSourceObj != nullptr
+            && attrTargetObj != nullptr && attrIsSim != nullptr && attrSimInfo != nullptr
+            && attrTest != nullptr && attrRunTests != nullptr && attrSkipSafeTests != nullptr
+            && attrSearchForTooltip != nullptr && attrInvertTest != nullptr && attrTooltip != nullptr
+            && attrIcon != nullptr && attrInfluenceByActiveMood != nullptr && attrPrivCommodityFlags != nullptr
+            && attrCommodityFlags != nullptr && attrFget != nullptr && attrShiftHeld != nullptr
+            && attrContext != nullptr && attrDebug != nullptr && attrCheat != nullptr
+            && attrBuildBuyTags != nullptr && attrNext != nullptr && attrContains != nullptr && attrPoints != nullptr && attrAffordance != nullptr
+            && attrFormerlyScoredMotives != nullptr && attrActivelyScoredMotives != nullptr
+            && attrTestEventCallbackMap != nullptr && attrEventType != nullptr && attrCustomKeys != nullptr
+            && attrInst != nullptr && attrOwner != nullptr && attrParticipantType != nullptr && attrSelf != nullptr
+            && attrAop != nullptr && emptyTuple != nullptr && invertedReasonStr != nullptr;
+    }
 };
 
 /**
@@ -96,6 +136,7 @@ struct EvalInternedAttrs
         attrs.attrExpectedKwargs = PyUnicode_InternFromString("expected_kwargs");
         attrs.attrGetExpectedArgs = PyUnicode_InternFromString("get_expected_args");
         attrs.attrGetParticipants = PyUnicode_InternFromString("get_participants");
+        attrs.attrGetPartBase = PyUnicode_InternFromString("_get_participants_base");
         attrs.attrEventKey = PyUnicode_InternFromString("event_key");
         attrs.attrSourceObj = PyUnicode_InternFromString("_source_obj");
         attrs.attrTargetObj = PyUnicode_InternFromString("_target_obj");
@@ -117,12 +158,20 @@ struct EvalInternedAttrs
         attrs.attrDebug = PyUnicode_InternFromString("debug");
         attrs.attrCheat = PyUnicode_InternFromString("cheat");
         attrs.attrBuildBuyTags = PyUnicode_InternFromString("build_buy_tags");
+        attrs.attrNext = PyUnicode_InternFromString("__next__");
+        attrs.attrContains = PyUnicode_InternFromString("__contains__");
         attrs.attrPoints = PyUnicode_InternFromString("points");
         attrs.attrAffordance = PyUnicode_InternFromString("affordance");
         attrs.attrFormerlyScoredMotives = PyUnicode_InternFromString("_formerly_scored_motives");
         attrs.attrActivelyScoredMotives = PyUnicode_InternFromString("_actively_scored_motives");
         attrs.attrTestEventCallbackMap = PyUnicode_InternFromString("_test_event_callback_map");
+        attrs.attrEventType = PyUnicode_InternFromString("event_type");
         attrs.attrCustomKeys = PyUnicode_InternFromString("custom_keys");
+        attrs.attrInst = PyUnicode_InternFromString("inst");
+        attrs.attrOwner = PyUnicode_InternFromString("owner");
+        attrs.attrParticipantType = PyUnicode_InternFromString("participant_type");
+        attrs.attrSelf = PyUnicode_InternFromString("self");
+        attrs.attrAop = PyUnicode_InternFromString("aop");
         attrs.emptyTuple = PyTuple_New(0);
         attrs.invertedReasonStr = PyUnicode_InternFromString("Tests passed, but result was inverted");
     }
@@ -164,6 +213,22 @@ struct EvalInternedAttrs
 
         auto* smaller { nLeft <= nRight ? leftSet : rightSet };
         auto* larger { nLeft <= nRight ? rightSet : leftSet };
+
+        // 精确 frozenset 在整个调用中被上层保活且不可变。避免每次交集检查创建迭代器。
+        // 可变集合、含自定义迭代行为的子类继续使用普通迭代器。
+        if (smaller->obType == &PyFrozenSet_Type)
+        {
+            PySsize pos {};
+            PyHash hash {};
+            PyObjectPtr item {};
+            while (_PySet_NextEntry(smaller, &pos, &item, &hash) > 0)
+            {
+                const auto hit { PySet_Contains(larger, item) };
+                if (hit != 0)
+                    return hit;
+            }
+            return 0;
+        }
 
         auto iterRef { PyRef::Adopt(PyObject_GetIter(smaller)) };
         if (!iterRef)
@@ -250,6 +315,12 @@ struct EvalInternedAttrs
     const auto inSrc { PySet_Contains(sourceSet, participantType) };
     if (inSrc < 0)
     {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+        {
+            PyErr_Clear();
+            outHandled = false;
+            return nullptr;
+        }
         outHandled = true;
         return nullptr;
     }
@@ -278,6 +349,12 @@ struct EvalInternedAttrs
     const auto inTgt { PySet_Contains(targetSet, participantType) };
     if (inTgt < 0)
     {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+        {
+            PyErr_Clear();
+            outHandled = false;
+            return nullptr;
+        }
         outHandled = true;
         return nullptr;
     }
@@ -343,23 +420,45 @@ inline std::array<RawPtr<EvalBoundMethodObject>, evalBoundPoolCap> evalBoundPool
 /** @brief 空闲池当前可用数量。 */
 inline std::size_t evalBoundPoolCount {};
 
-/**
- * @brief EvalBoundMethod 析构回调：释放引用并归还对象池。
- * @param selfObj 绑定对象。
- */
-auto EvalBoundMethodDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief EvalBoundMethod 循环 GC 遍历槽。 */
+[[nodiscard]] auto EvalBoundMethodTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<EvalBoundMethodObject>>(selfObj) };
+    if (const auto r { PyVisit(self->descr, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->boundTarget, visit, arg) }; r != 0) return r;
+    return 0;
+}
+
+/** @brief EvalBoundMethod 循环 GC 清理槽。 */
+[[nodiscard]] auto EvalBoundMethodClear(PyObjectPtr selfObj) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<EvalBoundMethodObject>>(selfObj) };
     PyClear(self->descr);
     PyClear(self->boundTarget);
     self->execFn = nullptr;
+    return 0;
+}
+
+/**
+ * @brief EvalBoundMethod 析构回调：移出 GC 追踪后释放引用并归还对象池。
+ * @param selfObj 绑定对象。
+ */
+auto EvalBoundMethodDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    auto* self { reinterpret_cast<RawPtr<EvalBoundMethodObject>>(selfObj) };
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(EvalBoundMethodClear(selfObj));
 
     if (evalBoundPoolCount < evalBoundPoolCap)
     {
         evalBoundPool[evalBoundPoolCount++] = self;
         return;
     }
-    PyObject_Free(selfObj);
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief 暴露 __func__ 只读属性，返回底层描述符对象（兼容 Python 内省与覆写检测）。 */
@@ -372,9 +471,20 @@ auto EvalBoundMethodDealloc(PyObjectPtr selfObj) noexcept -> void
     return self->descr;
 }
 
+/** @brief 暴露 __self__ 只读属性，返回绑定的实例或类对象。 */
+[[nodiscard]] auto EvalBoundMethodGetSelf(PyObjectPtr selfObj, RawPtr<void>) noexcept -> PyObjectPtr
+{
+    auto* self { reinterpret_cast<RawPtr<EvalBoundMethodObject>>(selfObj) };
+    if (self->boundTarget == nullptr)
+        return ReturnPyNone();
+    PyIncRef(self->boundTarget);
+    return self->boundTarget;
+}
+
 /** @brief EvalBoundMethod 属性定义表。 */
 inline PyGetSetDef evalBoundMethodGetSet[] {
     { "__func__", &EvalBoundMethodGetFunc, nullptr, "Underlying native descriptor.", nullptr },
+    { "__self__", &EvalBoundMethodGetSelf, nullptr, "Bound instance or class.", nullptr },
     { nullptr, nullptr, nullptr, nullptr, nullptr }
 };
 
@@ -388,6 +498,11 @@ inline PyGetSetDef evalBoundMethodGetSet[] {
 [[nodiscard]] auto EvalBoundMethodCall(PyObjectPtr selfObj, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<EvalBoundMethodObject>>(selfObj) };
+    if (self->execFn == nullptr || self->descr == nullptr || self->boundTarget == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "EvalBoundMethod has been cleared by GC.");
+        return nullptr;
+    }
     return self->execFn(self->descr, self->boundTarget, args, kwargs);
 }
 
@@ -402,9 +517,9 @@ inline PyTypeObject EvalBoundMethodType {
     nullptr, nullptr, nullptr, nullptr,
     EvalBoundMethodCall,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Pooled zero-frame bound method for BBXY SimTurbo L3 evaluators.",
-    nullptr, nullptr, nullptr,
+    EvalBoundMethodTraverse, EvalBoundMethodClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, evalBoundMethodGetSet,
     nullptr, nullptr, nullptr, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -426,11 +541,13 @@ inline PyTypeObject EvalBoundMethodType {
 ) noexcept -> PyObjectPtr
 {
     RawPtr<EvalBoundMethodObject> obj {};
+    auto fromPool { false };
     if (evalBoundPoolCount > 0)
     {
         obj = evalBoundPool[--evalBoundPoolCount];
         obj->obBase.obRefcnt = 1;
         obj->obBase.obType = &EvalBoundMethodType;
+        fromPool = true;
     }
     else
     {
@@ -444,6 +561,8 @@ inline PyTypeObject EvalBoundMethodType {
     obj->boundTarget = boundTarget;
     PyIncRef(boundTarget);
     obj->execFn = execFn;
+    if (fromPool)
+        PyObject_GC_Track(obj);
     return reinterpret_cast<PyObjectPtr>(obj);
 }
 
@@ -499,23 +618,186 @@ struct FastSharedParticipantsObject
 };
 
 /**
- * @brief FastSharedParticipants 执行体。
+ * @brief 校验关键字字典全部键均为精确 Python str（无自定义 str 子类 __hash__/__eq__ 覆写）。
+ */
+[[nodiscard]] inline auto AreAllKwKeysExactStrings(PyObjectPtr kwargs, PyTypePtr strType) noexcept -> bool
+{
+    PySsize pos {};
+    PyObjectPtr k {};
+    PyObjectPtr v {};
+    while (PyDict_Next(kwargs, &pos, &k, &v) != 0)
+    {
+        if (k == nullptr || k->obType != strType)
+            return false;
+    }
+    return true;
+}
+
+/**
+ * @brief FastSharedParticipants 执行体（支持 selfObj == nullptr 时按 CPython 3.7 单遍语义从 kwargs 提取 'self'，杜绝两阶段拆包偏差）。
  */
 [[nodiscard]] auto ExecSharedParticipants(
     PyObjectPtr descrObj,
     PyObjectPtr selfObj,
     PyObjectPtr args,
-    PyObjectPtr
+    PyObjectPtr kwargs
 ) noexcept -> PyObjectPtr
 {
     auto* descr { reinterpret_cast<RawPtr<FastSharedParticipantsObject>>(descrObj) };
-    const auto nArgs { PyTuple_Size(args) };
-    if (nArgs < 1)
+    if (descr->sharedTypesSet == nullptr || descr->origSharedFn == nullptr
+        || (!descr->isStaticMode && descr->resolverParticipant == nullptr))
     {
-        PyErr_SetString(PyExc_TypeError, "_get_participants_base() missing participant_type argument.");
+        PyErr_SetString(PyExc_RuntimeError, "FastSharedParticipants has been cleared by GC.");
         return nullptr;
     }
-    auto* pt { PyTuple_GetItem(args, 0) };
+    const auto& attrs { GetEvalAttrs() };
+    const auto nArgs { PyTuple_Size(args) };
+    const auto nKw { kwargs != nullptr ? PyDict_Size(kwargs) : PySsize { 0 } };
+    auto* strType { attrs.attrSelf->obType };
+
+    PyRef selfHold {};
+    PyObjectPtr pt {};
+    PyRef ptKwHold {};
+    PyRef kwSnap {};
+    PySsize nKwSnap {};
+    if (nKw > 0)
+    {
+        kwSnap = PyRef::Adopt(PyDict_Copy(kwargs));
+        if (!kwSnap)
+            return nullptr;
+        nKwSnap = PyDict_Size(kwSnap.Get());
+    }
+    if (!descr->isStaticMode)
+    {
+        // 严格对齐 EA Resolver._get_participants_base(self, participant_type, **kwargs) 单遍解析语义
+        const auto hasPosPt { selfObj != nullptr && nArgs >= 1 };
+        auto needSinglePass { nKwSnap > 0 && !AreAllKwKeysExactStrings(kwSnap.Get(), strType) };
+        if (nKwSnap > 0 && !needSinglePass)
+        {
+            auto* rawSelf { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrSelf) };
+            if (rawSelf == nullptr && PyErr_Occurred() != nullptr)
+                return nullptr;
+            auto* kwPt { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrParticipantType) };
+            if (kwPt == nullptr && PyErr_Occurred() != nullptr)
+                return nullptr;
+            if ((rawSelf != nullptr && selfObj != nullptr) || (kwPt != nullptr && hasPosPt))
+            {
+                needSinglePass = true;
+            }
+            else
+            {
+                if (rawSelf != nullptr)
+                {
+                    selfHold = PyRef::Borrow(rawSelf);
+                    selfObj = selfHold.Get();
+                }
+                if (kwPt != nullptr)
+                {
+                    ptKwHold = PyRef::Borrow(kwPt);
+                    pt = ptKwHold.Get();
+                }
+            }
+        }
+        if (needSinglePass)
+        {
+            PyRef extraKw {};
+            PySsize pos {};
+            PyObjectPtr k {};
+            PyObjectPtr v {};
+            while (PyDict_Next(kwSnap.Get(), &pos, &k, &v) != 0)
+            {
+                if (k == nullptr || (k->obType != strType && PyType_IsSubtype(k->obType, strType) == 0))
+                {
+                    PyErr_SetString(PyExc_TypeError, "_get_participants_base() keywords must be strings");
+                    return nullptr;
+                }
+                auto kRef { PyRef::Borrow(k) };
+                auto vRef { PyRef::Borrow(v) };
+                const auto eqSelf {
+                    (kRef.Get() == attrs.attrSelf) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrSelf, pyEq)
+                };
+                if (eqSelf < 0)
+                    return nullptr;
+                if (eqSelf != 0)
+                {
+                    if (selfObj != nullptr)
+                    {
+                        PyErr_SetString(PyExc_TypeError, "_get_participants_base() got multiple values for argument 'self'.");
+                        return nullptr;
+                    }
+                    selfHold = std::move(vRef);
+                    selfObj = selfHold.Get();
+                    continue;
+                }
+                const auto eqPt {
+                    (kRef.Get() == attrs.attrParticipantType) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrParticipantType, pyEq)
+                };
+                if (eqPt < 0)
+                    return nullptr;
+                if (eqPt != 0)
+                {
+                    if (hasPosPt || ptKwHold)
+                    {
+                        PyErr_SetString(PyExc_TypeError, "_get_participants_base() got multiple values for argument 'participant_type'.");
+                        return nullptr;
+                    }
+                    ptKwHold = std::move(vRef);
+                    pt = ptKwHold.Get();
+                    continue;
+                }
+                // 对齐 CPython 3.7 CO_VARKEYWORDS：额外键立即写入临时 kwdict，触发完整 __hash__ 与碰撞校验
+                if (!extraKw)
+                {
+                    extraKw = PyRef::Adopt(PyDict_New());
+                    if (!extraKw)
+                        return nullptr;
+                }
+                if (PyDict_SetItem(extraKw.Get(), kRef.Get(), vRef.Get()) != 0)
+                    return nullptr;
+            }
+        }
+        if (selfObj == nullptr)
+        {
+            PyErr_SetString(PyExc_TypeError, "_get_participants_base() missing required argument 'self'.");
+            return nullptr;
+        }
+        if (nArgs > 1)
+        {
+            PyErr_SetString(PyExc_TypeError, "_get_participants_base() takes 1 positional argument 'participant_type'.");
+            return nullptr;
+        }
+        if (hasPosPt)
+            pt = PyTuple_GetItem(args, 0);
+        if (!hasPosPt && !ptKwHold)
+        {
+            PyErr_SetString(PyExc_TypeError, "_get_participants_base() missing required argument 'participant_type'.");
+            return nullptr;
+        }
+    }
+    else
+    {
+        // staticmethod get_particpants_shared(participant_type) 不接受额外 **kwargs 或非精确字符串键
+        if (nArgs == 1 && nKwSnap == 0)
+        {
+            pt = PyTuple_GetItem(args, 0);
+        }
+        else if (nArgs == 0 && nKwSnap == 1 && AreAllKwKeysExactStrings(kwSnap.Get(), strType))
+        {
+            auto* kwPt { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrParticipantType) };
+            if (kwPt == nullptr)
+            {
+                if (PyErr_Occurred() != nullptr)
+                    return nullptr;
+                return PyObject_Call(descr->origSharedFn, args, kwSnap.Get());
+            }
+            ptKwHold = PyRef::Borrow(kwPt);
+            pt = ptKwHold.Get();
+        }
+        else
+        {
+            return PyObject_Call(descr->origSharedFn, args, kwSnap ? kwSnap.Get() : kwargs);
+        }
+    }
 
     if (!descr->isStaticMode)
     {
@@ -531,21 +813,51 @@ struct FastSharedParticipantsObject
 
     const auto inShared { PySet_Contains(descr->sharedTypesSet, pt) };
     if (inShared < 0)
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+        {
+            // EA 原版使用 == 链式比对不求哈希，对不可哈希 participant_type 清错回退 origSharedFn
+            PyErr_Clear();
+            return PyObject_CallFunctionObjArgs(descr->origSharedFn, pt, nullptr);
+        }
         return nullptr;
+    }
     if (inShared == 0)
         return ReturnPyNone();
 
     return PyObject_CallFunctionObjArgs(descr->origSharedFn, pt, nullptr);
 }
 
-/** @brief FastSharedParticipants 析构。 */
-auto FastSharedParticipantsDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastSharedParticipants 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastSharedParticipantsTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastSharedParticipantsObject>>(selfObj) };
-    PyDecRef(self->resolverParticipant);
-    PyDecRef(self->sharedTypesSet);
-    PyDecRef(self->origSharedFn);
-    PyObject_Free(selfObj);
+    if (const auto r { PyVisit(self->resolverParticipant, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->sharedTypesSet, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->origSharedFn, visit, arg) }; r != 0) return r;
+    return 0;
+}
+
+/** @brief FastSharedParticipants 循环 GC 清理槽。 */
+[[nodiscard]] auto FastSharedParticipantsClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastSharedParticipantsObject>>(selfObj) };
+    PyClear(self->resolverParticipant);
+    PyClear(self->sharedTypesSet);
+    PyClear(self->origSharedFn);
+    return 0;
+}
+
+/** @brief FastSharedParticipants 析构（遵循循环 GC 销毁顺序）。 */
+auto FastSharedParticipantsDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastSharedParticipantsClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastSharedParticipants 描述符绑定。 */
@@ -560,23 +872,25 @@ auto FastSharedParticipantsDealloc(PyObjectPtr selfObj) noexcept -> void
     return AllocEvalBoundMethod(selfObj, inst, ExecSharedParticipants);
 }
 
-/** @brief FastSharedParticipants 直接调用（未绑定或 staticmethod 模式）。 */
+/** @brief FastSharedParticipants 直接调用（未绑定含 self= 关键字或 staticmethod 模式）。 */
 [[nodiscard]] auto FastSharedParticipantsCall(PyObjectPtr selfObj, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastSharedParticipantsObject>>(selfObj) };
     if (self->isStaticMode)
         return ExecSharedParticipants(selfObj, PyNone(), args, kwargs);
     const auto nArgs { PyTuple_Size(args) };
-    if (nArgs < 2)
-    {
-        PyErr_SetString(PyExc_TypeError, "_get_participants_base() requires (self, participant_type).");
-        return nullptr;
-    }
+    if (nArgs < 1)
+        return ExecSharedParticipants(selfObj, nullptr, args, kwargs);
     auto* boundSelf { PyTuple_GetItem(args, 0) };
-    auto* pt { PyTuple_GetItem(args, 1) };
-    auto subArgs { PyRef::Adopt(MakeSingletonTuple(pt)) };
+    auto subArgs { PyRef::Adopt(PyTuple_New(nArgs - 1)) };
     if (!subArgs)
         return nullptr;
+    for (PySsize i { 1 }; i < nArgs; ++i)
+    {
+        auto* it { PyTuple_GetItem(args, i) };
+        PyIncRef(it);
+        PyTuple_SetItem(subArgs.Get(), i - 1, it);
+    }
     return ExecSharedParticipants(selfObj, boundSelf, subArgs.Get(), kwargs);
 }
 
@@ -591,9 +905,9 @@ inline PyTypeObject FastSharedParticipantsType {
     nullptr, nullptr, nullptr, nullptr,
     FastSharedParticipantsCall,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "O(1) native guard for Resolver._get_participants_base / get_particpants_shared.",
-    nullptr, nullptr, nullptr,
+    FastSharedParticipantsTraverse, FastSharedParticipantsClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr,
     FastSharedParticipantsDescrGet, nullptr,
@@ -625,6 +939,32 @@ struct FastDoubleObjGetPartObject
     PyObjectPtr origFn;
 };
 
+/**
+ * @brief 零分配校验 selfObj 的 _get_participants_base 仍为本模组原生 FastSharedParticipants（未被子类/外部 Mod 热补丁、实例遮蔽或自定义 __getattribute__ 劫持）。
+ * @returns 1=标准安全可跳过 _get_participants_base，0=存在自定义覆盖需走原版，-1=异常。
+ */
+[[nodiscard]] inline auto HasStockSharedParticipantsBase(
+    PyObjectPtr selfObj,
+    const EvalInternedAttrs& attrs
+) noexcept -> int
+{
+    if (selfObj == nullptr || !HasStandardObjectGetattro(selfObj->obType))
+        return 0;
+    auto* baseDescr { _PyType_Lookup(selfObj->obType, attrs.attrGetPartBase) };
+    if (baseDescr == nullptr || baseDescr->obType != &FastSharedParticipantsType)
+        return 0;
+    auto* dictPtr { _PyObject_GetDictPtr(selfObj) };
+    if (dictPtr != nullptr && *dictPtr != nullptr)
+    {
+        auto* baseInst { PyDict_GetItemWithError(*dictPtr, attrs.attrGetPartBase) };
+        if (baseInst == nullptr && PyErr_Occurred() != nullptr)
+            return -1;
+        if (baseInst != nullptr)
+            return 0;
+    }
+    return 1;
+}
+
 /** @brief FastDoubleObjGetPart 执行体。 */
 [[nodiscard]] auto ExecDoubleObjGetPart(
     PyObjectPtr descrObj,
@@ -634,29 +974,90 @@ struct FastDoubleObjGetPartObject
 ) noexcept -> PyObjectPtr
 {
     auto* descr { reinterpret_cast<RawPtr<FastDoubleObjGetPartObject>>(descrObj) };
-    if (PyTuple_Size(args) >= 1)
+    if (descr->origFn == nullptr || descr->sourceSet == nullptr || descr->targetSet == nullptr)
     {
-        auto* pt { PyTuple_GetItem(args, 0) };
-        auto handled { false };
-        auto* fastRes { TryInlineDoubleObjectParticipants(
-            selfObj, pt, descr->resolverParticipant, descr->fromEventData, descr->sourceSet, descr->targetSet, handled
-        ) };
-        if (handled)
-            return fastRes;
+        PyErr_SetString(PyExc_RuntimeError, "FastDoubleObjectGetParticipants has been cleared by GC.");
+        return nullptr;
     }
-    return ForwardWithSelf(descr->origFn, selfObj, args, kwargs);
+    const auto& attrs { GetEvalAttrs() };
+    const auto nArgs { PyTuple_Size(args) };
+    const auto nKw { kwargs != nullptr ? PyDict_Size(kwargs) : PySsize { 0 } };
+    PyRef kwSnap {};
+    if (nArgs == 1)
+    {
+        // 先独立快照再检精确 str 键与冲突（非精确 str 透传原函数触发标准 CALL_FUNCTION_EX 逻辑），免疫 GC 竞态与回调篡改
+        if (nKw > 0)
+        {
+            kwSnap = PyRef::Adopt(PyDict_Copy(kwargs));
+            if (!kwSnap)
+                return nullptr;
+            if (PyDict_Size(kwSnap.Get()) > 0)
+            {
+                if (!AreAllKwKeysExactStrings(kwSnap.Get(), attrs.attrSelf->obType))
+                    return ForwardWithSelf(descr->origFn, selfObj, args, kwSnap.Get());
+                auto* dupSelf { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrSelf) };
+                if (dupSelf == nullptr && PyErr_Occurred() != nullptr)
+                    return nullptr;
+                if (dupSelf != nullptr)
+                    return ForwardWithSelf(descr->origFn, selfObj, args, kwSnap.Get());
+                auto* dupPt { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrParticipantType) };
+                if (dupPt == nullptr && PyErr_Occurred() != nullptr)
+                    return nullptr;
+                if (dupPt != nullptr)
+                    return ForwardWithSelf(descr->origFn, selfObj, args, kwSnap.Get());
+            }
+        }
+        const auto stockBase { HasStockSharedParticipantsBase(selfObj, attrs) };
+        if (stockBase < 0)
+            return nullptr;
+        if (stockBase != 0)
+        {
+            auto* pt { PyTuple_GetItem(args, 0) };
+            auto handled { false };
+            auto* fastRes { TryInlineDoubleObjectParticipants(
+                selfObj, pt, descr->resolverParticipant, descr->fromEventData, descr->sourceSet, descr->targetSet, handled
+            ) };
+            if (handled)
+                return fastRes;
+        }
+    }
+    return ForwardWithSelf(descr->origFn, selfObj, args, kwSnap ? kwSnap.Get() : kwargs);
 }
 
-/** @brief FastDoubleObjGetPart 析构。 */
-auto FastDoubleObjGetPartDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastDoubleObjGetPart 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastDoubleObjGetPartTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastDoubleObjGetPartObject>>(selfObj) };
-    PyDecRef(self->resolverParticipant);
-    PyDecRef(self->fromEventData);
-    PyDecRef(self->sourceSet);
-    PyDecRef(self->targetSet);
-    PyDecRef(self->origFn);
-    PyObject_Free(selfObj);
+    if (const auto r { PyVisit(self->resolverParticipant, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->fromEventData, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->sourceSet, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->targetSet, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->origFn, visit, arg) }; r != 0) return r;
+    return 0;
+}
+
+/** @brief FastDoubleObjGetPart 循环 GC 清理槽。 */
+[[nodiscard]] auto FastDoubleObjGetPartClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastDoubleObjGetPartObject>>(selfObj) };
+    PyClear(self->resolverParticipant);
+    PyClear(self->fromEventData);
+    PyClear(self->sourceSet);
+    PyClear(self->targetSet);
+    PyClear(self->origFn);
+    return 0;
+}
+
+/** @brief FastDoubleObjGetPart 析构（遵循循环 GC 销毁顺序）。 */
+auto FastDoubleObjGetPartDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastDoubleObjGetPartClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastDoubleObjGetPart 描述符绑定。 */
@@ -677,6 +1078,11 @@ auto FastDoubleObjGetPartDealloc(PyObjectPtr selfObj) noexcept -> void
     if (nArgs < 2)
     {
         auto* self { reinterpret_cast<RawPtr<FastDoubleObjGetPartObject>>(selfObj) };
+        if (self->origFn == nullptr)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "FastDoubleObjectGetParticipants has been cleared by GC.");
+            return nullptr;
+        }
         return PyObject_Call(self->origFn, args, kwargs);
     }
     auto* inst { PyTuple_GetItem(args, 0) };
@@ -703,9 +1109,9 @@ inline PyTypeObject FastDoubleObjGetPartType {
     nullptr, nullptr, nullptr, nullptr,
     FastDoubleObjGetPartCall,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Zero-frame native DoubleObjectResolver.get_participants evaluator.",
-    nullptr, nullptr, nullptr,
+    FastDoubleObjGetPartTraverse, FastDoubleObjGetPartClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr,
     FastDoubleObjGetPartDescrGet, nullptr,
@@ -743,6 +1149,41 @@ struct FastResolverCallObject
     PyObjectPtr targetSet;
 };
 
+/**
+ * @brief 零分配校验当前 DoubleObjectResolver 实例是否安全可内联（无自定义 __getattribute__、无实例遮蔽且类槽仍为本模组原生描述符）。
+ * @returns 1=可安全内联，0=存在热补丁或实例遮蔽需走常规查找，-1=异常。
+ */
+[[nodiscard]] inline auto CanInlineDoubleObjectResolver(
+    PyObjectPtr selfObj,
+    RawPtr<const FastResolverCallObject> descr,
+    const EvalInternedAttrs& attrs
+) noexcept -> int
+{
+    if (descr->doubleObjResolverCls == nullptr
+        || reinterpret_cast<PyObjectPtr>(selfObj->obType) != descr->doubleObjResolverCls
+        || descr->sourceSet == nullptr
+        || descr->targetSet == nullptr)
+    {
+        return 0;
+    }
+    const auto stockBase { HasStockSharedParticipantsBase(selfObj, attrs) };
+    if (stockBase <= 0)
+        return stockBase;
+    auto* gpDescr { _PyType_Lookup(selfObj->obType, attrs.attrGetParticipants) };
+    if (gpDescr == nullptr || gpDescr->obType != &FastDoubleObjGetPartType)
+        return 0;
+    auto* dictPtr { _PyObject_GetDictPtr(selfObj) };
+    if (dictPtr != nullptr && *dictPtr != nullptr)
+    {
+        auto* gpInst { PyDict_GetItemWithError(*dictPtr, attrs.attrGetParticipants) };
+        if (gpInst == nullptr && PyErr_Occurred() != nullptr)
+            return -1;
+        if (gpInst != nullptr)
+            return 0;
+    }
+    return 1;
+}
+
 /** @brief FastResolverCall 核心执行体。 */
 [[nodiscard]] auto ExecResolverCall(
     PyObjectPtr descrObj,
@@ -752,22 +1193,34 @@ struct FastResolverCallObject
 ) noexcept -> PyObjectPtr
 {
     auto* descr { reinterpret_cast<RawPtr<FastResolverCallObject>>(descrObj) };
+    if (descr->resolverModDict == nullptr || descr->singleTypesSet == nullptr || descr->origCallFn == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastResolverCall has been cleared by GC.");
+        return nullptr;
+    }
     const auto& attrs { GetEvalAttrs() };
 
     if (PyTuple_Size(args) != 1 || (kwargs != nullptr && PyDict_Size(kwargs) != 0))
         return ForwardWithSelf(descr->origCallFn, selfObj, args, kwargs);
 
     // 若开启 EA test_profile 性能剖析，直接无损回退原版记录逻辑
-    auto* profVal { PyDict_GetItem(descr->resolverModDict, attrs.attrTestProfile) };
+    auto* profVal { PyDict_GetItemWithError(descr->resolverModDict, attrs.attrTestProfile) };
+    if (profVal == nullptr && PyErr_Occurred() != nullptr)
+        return nullptr;
     if (profVal != nullptr && profVal != PyNone())
         return ForwardWithSelf(descr->origCallFn, selfObj, args, kwargs);
 
     auto* testObj { PyTuple_GetItem(args, 0) };
 
-    // 1. 读取或惰性初始化 test.expected_kwargs
-    auto expectedRef { PyRef::Adopt(PyObject_GetAttr(testObj, attrs.attrExpectedKwargs)) };
-    if (!expectedRef)
-        return nullptr;
+    // 1. 纯 C 零回调读取静态 test.expected_kwargs（覆盖 EA BaseTest 类属性 None 及实例 __slots__/__dict__ 缓存元组），
+    //    遇 @property / 自定义描述符 / 覆写 __getattribute__ 时 0 预读直接回退 origCallFn，杜绝双重求值
+    PyRef expectedRef {};
+    if (!TryPeekStaticInstanceAttr(testObj, attrs.attrExpectedKwargs, expectedRef, false))
+    {
+        if (PyErr_Occurred() != nullptr)
+            return nullptr;
+        return ForwardWithSelf(descr->origCallFn, selfObj, args, kwargs);
+    }
 
     if (expectedRef.Get() == PyNone())
     {
@@ -787,24 +1240,38 @@ struct FastResolverCallObject
         {
             if (expArgs.Get()->obType == &PyDict_Type)
             {
-                const auto dsz { PyDict_Size(expArgs.Get()) };
-                newExpected = PyRef::Adopt(PyTuple_New(dsz));
-                if (!newExpected)
+                // 拷贝私有字典快照并先用 PyList_New(0)+PyList_Append 聚合全部 2-tuple，再一次性构造并填满 newExpected，
+                // 彻底消除 <NULL> 元组槽位跨越 PyTuple_New(2) GC 分配窗口的风险
+                auto expSnap { PyRef::Adopt(PyDict_Copy(expArgs.Get())) };
+                if (!expSnap)
+                    return nullptr;
+                auto pairList { PyRef::Adopt(PyList_New(0)) };
+                if (!pairList)
                     return nullptr;
                 PySsize pos {};
-                PySsize idx {};
                 PyObjectPtr k {};
                 PyObjectPtr v {};
-                while (PyDict_Next(expArgs.Get(), &pos, &k, &v) != 0)
+                while (PyDict_Next(expSnap.Get(), &pos, &k, &v) != 0)
                 {
+                    auto kHold { PyRef::Borrow(k) };
+                    auto vHold { PyRef::Borrow(v) };
                     auto pairRef { PyRef::Adopt(PyTuple_New(2)) };
                     if (!pairRef)
                         return nullptr;
-                    PyIncRef(k);
-                    PyIncRef(v);
-                    PyTuple_SetItem(pairRef.Get(), 0, k);
-                    PyTuple_SetItem(pairRef.Get(), 1, v);
-                    PyTuple_SetItem(newExpected.Get(), idx++, pairRef.Release());
+                    PyTuple_SetItem(pairRef.Get(), 0, kHold.Release());
+                    PyTuple_SetItem(pairRef.Get(), 1, vHold.Release());
+                    if (PyList_Append(pairList.Get(), pairRef.Get()) != 0)
+                        return nullptr;
+                }
+                const auto pairCount { PyList_Size(pairList.Get()) };
+                newExpected = PyRef::Adopt(PyTuple_New(pairCount));
+                if (!newExpected)
+                    return nullptr;
+                for (PySsize idx {}; idx < pairCount; ++idx)
+                {
+                    auto* pItem { PyList_GetItem(pairList.Get(), idx) };
+                    PyIncRef(pItem);
+                    PyTuple_SetItem(newExpected.Get(), idx, pItem);
                 }
             }
             else
@@ -834,18 +1301,17 @@ struct FastResolverCallObject
         if (nKw == 0)
             return PyObject_Call(testObj, attrs.emptyTuple, nullptr);
 
+        // 进入主循环前 O(nKw) 纯 C 类型预检：若有任意非精确 2-tuple 项立即整体回退 origCallFn，杜绝前序 get_participants 重复执行
+        for (PySsize pre {}; pre < nKw; ++pre)
+        {
+            auto* pairObj { PyTuple_GetItem(expectedRef.Get(), pre) };
+            if (pairObj == nullptr || pairObj->obType != &PyTuple_Type || PyTuple_Size(pairObj) != 2)
+                return ForwardWithSelf(descr->origCallFn, selfObj, args, kwargs);
+        }
+
         auto resolvedArgs { PyRef::Adopt(PyDict_New()) };
         if (!resolvedArgs)
             return nullptr;
-
-        const auto isExactDoubleObj {
-            descr->doubleObjResolverCls != nullptr
-            && reinterpret_cast<PyObjectPtr>(selfObj->obType) == descr->doubleObjResolverCls
-            && descr->sourceSet != nullptr
-            && descr->targetSet != nullptr
-        };
-
-        PyRef getPartMethod {};
 
         for (PySsize i {}; i < nKw; ++i)
         {
@@ -855,6 +1321,22 @@ struct FastResolverCallObject
 
             auto* eventKey { PyTuple_GetItem(pairObj, 0) };
             auto* participantType { PyTuple_GetItem(pairObj, 1) };
+
+            // 严格对齐 EA Resolver.__call__ 字节码顺序：先检 participant_type in SINGLE_TYPES，再调 get_participants
+            const auto isSingle { PySet_Contains(descr->singleTypesSet, participantType) };
+            if (isSingle < 0)
+                return nullptr;
+
+            // 每次内联前零分配重检（免疫 SINGLE_TYPES.__hash__/__eq__ 及上一项 is_sim/sim_info/回调期间热补丁或实例遮蔽）
+            auto isExactDoubleObj { false };
+            if (descr->doubleObjResolverCls != nullptr
+                && reinterpret_cast<PyObjectPtr>(selfObj->obType) == descr->doubleObjResolverCls)
+            {
+                const auto inlineCheck { CanInlineDoubleObjectResolver(selfObj, descr, attrs) };
+                if (inlineCheck < 0)
+                    return nullptr;
+                isExactDoubleObj = (inlineCheck != 0);
+            }
 
             PyRef valRef {};
             auto handledInline { false };
@@ -875,12 +1357,9 @@ struct FastResolverCallObject
 
             if (!handledInline)
             {
+                auto getPartMethod { PyRef::Adopt(PyObject_GetAttr(selfObj, attrs.attrGetParticipants)) };
                 if (!getPartMethod)
-                {
-                    getPartMethod = PyRef::Adopt(PyObject_GetAttr(selfObj, attrs.attrGetParticipants));
-                    if (!getPartMethod)
-                        return nullptr;
-                }
+                    return nullptr;
                 auto callArgs { PyRef::Adopt(MakeSingletonTuple(participantType)) };
                 auto callKw { PyRef::Adopt(PyDict_New()) };
                 if (!callArgs || !callKw)
@@ -892,23 +1371,30 @@ struct FastResolverCallObject
                     return nullptr;
             }
 
-            const auto isSingle { PySet_Contains(descr->singleTypesSet, participantType) };
-            if (isSingle < 0)
-                return nullptr;
-
             if (isSingle != 0)
             {
-                PyObjectPtr unwrapped { PyNone() };
+                // 保活解包后的借用指针，防止后续 PyDict_SetItem 键哈希/比较回调修改原 list 引发 UAF
+                auto unwrappedHold { PyRef::Borrow(PyNone()) };
                 auto* vPtr { valRef.Get() };
                 if (vPtr->obType == &PyTuple_Type)
                 {
                     if (PyTuple_Size(vPtr) > 0)
-                        unwrapped = PyTuple_GetItem(vPtr, 0);
+                    {
+                        auto* item { PyTuple_GetItem(vPtr, 0) };
+                        if (item == nullptr)
+                            return nullptr;
+                        unwrappedHold = PyRef::Borrow(item);
+                    }
                 }
                 else if (vPtr->obType == &PyList_Type)
                 {
                     if (PyList_Size(vPtr) > 0)
-                        unwrapped = PyList_GetItem(vPtr, 0);
+                    {
+                        auto* item { PyList_GetItem(vPtr, 0) };
+                        if (item == nullptr)
+                            return nullptr;
+                        unwrappedHold = PyRef::Borrow(item);
+                    }
                 }
                 else
                 {
@@ -920,7 +1406,8 @@ struct FastResolverCallObject
                         auto zeroIdx { PyRef::Adopt(PyLong_FromLongLong(0)) };
                         if (!zeroIdx)
                             return nullptr;
-                        auto subRef { PyRef::Adopt(PyObject_CallMethod(vPtr, "__getitem__", "O", zeroIdx.Get())) };
+                        // 严格对齐 EA 字节码 BINARY_SUBSCR（PyObject_GetItem）：不可下标对象抛 TypeError 且仅查找类型级 __getitem__
+                        auto subRef { PyRef::Adopt(PyObject_GetItem(vPtr, zeroIdx.Get())) };
                         if (!subRef)
                             return nullptr;
                         if (PyDict_SetItem(resolvedArgs.Get(), eventKey, subRef.Get()) != 0)
@@ -928,7 +1415,7 @@ struct FastResolverCallObject
                         continue;
                     }
                 }
-                if (PyDict_SetItem(resolvedArgs.Get(), eventKey, unwrapped) != 0)
+                if (PyDict_SetItem(resolvedArgs.Get(), eventKey, unwrappedHold.Get()) != 0)
                     return nullptr;
             }
             else
@@ -944,19 +1431,46 @@ struct FastResolverCallObject
     return ForwardWithSelf(descr->origCallFn, selfObj, args, kwargs);
 }
 
-/** @brief FastResolverCall 析构。 */
-auto FastResolverCallDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastResolverCall 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastResolverCallTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastResolverCallObject>>(selfObj) };
-    PyDecRef(self->resolverModDict);
-    PyDecRef(self->singleTypesSet);
-    PyDecRef(self->origCallFn);
-    PyDecRef(self->doubleObjResolverCls);
-    PyDecRef(self->resolverParticipant);
-    PyDecRef(self->fromEventData);
-    PyDecRef(self->sourceSet);
-    PyDecRef(self->targetSet);
-    PyObject_Free(selfObj);
+    if (const auto r { PyVisit(self->resolverModDict, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->singleTypesSet, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->origCallFn, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->doubleObjResolverCls, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->resolverParticipant, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->fromEventData, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->sourceSet, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->targetSet, visit, arg) }; r != 0) return r;
+    return 0;
+}
+
+/** @brief FastResolverCall 循环 GC 清理槽。 */
+[[nodiscard]] auto FastResolverCallClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastResolverCallObject>>(selfObj) };
+    PyClear(self->resolverModDict);
+    PyClear(self->singleTypesSet);
+    PyClear(self->origCallFn);
+    PyClear(self->doubleObjResolverCls);
+    PyClear(self->resolverParticipant);
+    PyClear(self->fromEventData);
+    PyClear(self->sourceSet);
+    PyClear(self->targetSet);
+    return 0;
+}
+
+/** @brief FastResolverCall 析构（遵循循环 GC 销毁顺序）。 */
+auto FastResolverCallDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastResolverCallClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastResolverCall 描述符绑定。 */
@@ -977,6 +1491,11 @@ auto FastResolverCallDealloc(PyObjectPtr selfObj) noexcept -> void
     if (nArgs != 2 || (kwargs != nullptr && PyDict_Size(kwargs) != 0))
     {
         auto* self { reinterpret_cast<RawPtr<FastResolverCallObject>>(selfObj) };
+        if (self->origCallFn == nullptr)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "FastResolverCall has been cleared by GC.");
+            return nullptr;
+        }
         return PyObject_Call(self->origCallFn, args, kwargs);
     }
     auto* inst { PyTuple_GetItem(args, 0) };
@@ -997,9 +1516,9 @@ inline PyTypeObject FastResolverCallType {
     nullptr, nullptr, nullptr, nullptr,
     FastResolverCallDirect,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Zero-frame native Resolver.__call__ with inline DoubleObjectResolver dispatch.",
-    nullptr, nullptr, nullptr,
+    FastResolverCallTraverse, FastResolverCallClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr,
     FastResolverCallDescrGet, nullptr,
@@ -1027,20 +1546,47 @@ struct FastTestSetNewObject
     PyObjectPtr origNewFn;
 };
 
-/** @brief FastTestSetNew 析构。 */
-auto FastTestSetNewDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastTestSetNew 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastTestSetNewTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastTestSetNewObject>>(selfObj) };
-    PyDecRef(self->testResultCls);
-    PyDecRef(self->testResultTrue);
-    PyDecRef(self->origNewFn);
-    PyObject_Free(selfObj);
+    if (const auto r { PyVisit(self->testResultCls, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->testResultTrue, visit, arg) }; r != 0) return r;
+    if (const auto r { PyVisit(self->origNewFn, visit, arg) }; r != 0) return r;
+    return 0;
+}
+
+/** @brief FastTestSetNew 循环 GC 清理槽。 */
+[[nodiscard]] auto FastTestSetNewClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastTestSetNewObject>>(selfObj) };
+    PyClear(self->testResultCls);
+    PyClear(self->testResultTrue);
+    PyClear(self->origNewFn);
+    return 0;
+}
+
+/** @brief FastTestSetNew 析构（遵循循环 GC 销毁顺序）。 */
+auto FastTestSetNewDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastTestSetNewClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastTestSetNew tp_call（作为 staticmethod 被调用：(cls, resolver)）。 */
 [[nodiscard]] auto FastTestSetNewCall(PyObjectPtr selfObj, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastTestSetNewObject>>(selfObj) };
+    if (self->testResultCls == nullptr || self->testResultTrue == nullptr || self->origNewFn == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastTestSetNew has been cleared by GC.");
+        return nullptr;
+    }
     const auto nArgs { PyTuple_Size(args) };
     if (nArgs != 2 || (kwargs != nullptr && PyDict_Size(kwargs) != 0))
         return PyObject_Call(self->origNewFn, args, kwargs);
@@ -1050,9 +1596,13 @@ auto FastTestSetNewDealloc(PyObjectPtr selfObj) noexcept -> void
     auto* resolver { PyTuple_GetItem(args, 1) };
 
     auto testListRef { PyRef::Adopt(PyObject_GetAttr(cls, attrs.attrTest)) };
+    if (!testListRef)
+        return nullptr;
     auto skipSafeRef { PyRef::Adopt(PyObject_GetAttr(resolver, attrs.attrSkipSafeTests)) };
+    if (!skipSafeRef)
+        return nullptr;
     auto searchTipRef { PyRef::Adopt(PyObject_GetAttr(resolver, attrs.attrSearchForTooltip)) };
-    if (!testListRef || !skipSafeRef || !searchTipRef)
+    if (!searchTipRef)
         return nullptr;
 
     auto runTestsFn { PyRef::Adopt(PyObject_GetAttr(testListRef.Get(), attrs.attrRunTests)) };
@@ -1089,21 +1639,28 @@ auto FastTestSetNewDealloc(PyObjectPtr selfObj) noexcept -> void
 
     // 反转通过结果：构造 TestResult(False, 'Tests passed, but result was inverted', tooltip=..., icon=..., influence_by_active_mood=...)
     auto tipRef { PyRef::Adopt(PyObject_GetAttr(invertRef.Get(), attrs.attrTooltip)) };
+    if (!tipRef)
+        return nullptr;
     auto iconRef { PyRef::Adopt(PyObject_GetAttr(resultRef.Get(), attrs.attrIcon)) };
+    if (!iconRef)
+        return nullptr;
     auto moodRef { PyRef::Adopt(PyObject_GetAttr(resultRef.Get(), attrs.attrInfluenceByActiveMood)) };
-    if (!tipRef || !iconRef || !moodRef)
+    if (!moodRef)
         return nullptr;
 
+    // 先分配并立刻填满 posArgs 再分配 kwDict，彻底消除未填充 <NULL> 元组跨越 PyDict_New() GC 窗口
     auto posArgs { PyRef::Adopt(PyTuple_New(2)) };
-    auto kwDict { PyRef::Adopt(PyDict_New()) };
-    if (!posArgs || !kwDict)
+    if (!posArgs)
         return nullptr;
-
     auto* pyFalse { PyFalse() };
     PyIncRef(pyFalse);
     PyIncRef(attrs.invertedReasonStr);
     PyTuple_SetItem(posArgs.Get(), 0, pyFalse);
     PyTuple_SetItem(posArgs.Get(), 1, attrs.invertedReasonStr);
+
+    auto kwDict { PyRef::Adopt(PyDict_New()) };
+    if (!kwDict)
+        return nullptr;
 
     if (PyDict_SetItem(kwDict.Get(), attrs.attrTooltip, tipRef.Get()) != 0
         || PyDict_SetItem(kwDict.Get(), attrs.attrIcon, iconRef.Get()) != 0
@@ -1125,9 +1682,9 @@ inline PyTypeObject FastTestSetNewType {
     nullptr, nullptr, nullptr, nullptr,
     FastTestSetNewCall,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Zero-frame native TestSetInstance.__new__ evaluator.",
-    nullptr, nullptr, nullptr,
+    FastTestSetNewTraverse, FastTestSetNewClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -1150,19 +1707,47 @@ struct FastFrozensetClassPropObject
     PyObjectPtr attrName;
 };
 
-/** @brief FastFrozensetClassProp 析构。 */
-auto FastFrozensetClassPropDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastFrozensetClassProp 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastFrozensetClassPropTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastFrozensetClassPropObject>>(selfObj) };
-    PyDecRef(self->attrName);
-    PyObject_Free(selfObj);
+    return PyVisit(self->attrName, visit, arg);
+}
+
+/** @brief FastFrozensetClassProp 循环 GC 清理槽。 */
+[[nodiscard]] auto FastFrozensetClassPropClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastFrozensetClassPropObject>>(selfObj) };
+    PyClear(self->attrName);
+    return 0;
+}
+
+/** @brief FastFrozensetClassProp 析构（遵循循环 GC 销毁顺序）。 */
+auto FastFrozensetClassPropDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastFrozensetClassPropClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastFrozensetClassProp tp_descr_get：零帧读取 frozenset 类属性。 */
 [[nodiscard]] auto FastFrozensetClassPropDescrGet(PyObjectPtr selfObj, PyObjectPtr inst, PyObjectPtr owner) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastFrozensetClassPropObject>>(selfObj) };
-    auto* clsObj { (owner != nullptr && owner != PyNone()) ? owner : (inst != nullptr ? reinterpret_cast<PyObjectPtr>(inst->obType) : nullptr) };
+    if (self->attrName == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastFrozensetClassProp has been cleared by GC.");
+        return nullptr;
+    }
+    auto* clsObj {
+        (owner != nullptr && owner != PyNone())
+            ? owner
+            : ((inst != nullptr && inst != PyNone()) ? reinterpret_cast<PyObjectPtr>(inst->obType) : nullptr)
+    };
     if (clsObj == nullptr)
     {
         PyIncRef(selfObj);
@@ -1187,9 +1772,9 @@ inline PyTypeObject FastFrozensetClassPropType {
     nullptr, nullptr, nullptr, nullptr,
     nullptr,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Zero-frame C++ classproperty returning frozenset attribute directly.",
-    nullptr, nullptr, nullptr,
+    FastFrozensetClassPropTraverse, FastFrozensetClassPropClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr,
     FastFrozensetClassPropDescrGet, nullptr,
@@ -1213,17 +1798,154 @@ auto FastClassPropertyGetDealloc(PyObjectPtr selfObj) noexcept -> void
     PyObject_Free(selfObj);
 }
 
-/** @brief FastClassPropertyGet 执行体：return self.fget(owner)。 */
+/** @brief FastClassPropertyGet 执行体：严格按 CPython 3.7 单遍 (self, inst, owner=None) 语义调用 self.fget(owner)。 */
 [[nodiscard]] auto ExecClassPropertyGet(
     PyObjectPtr,
     PyObjectPtr selfObj,
     PyObjectPtr args,
-    PyObjectPtr
+    PyObjectPtr kwargs
 ) noexcept -> PyObjectPtr
 {
+    const auto& attrs { GetEvalAttrs() };
     const auto nArgs { PyTuple_Size(args) };
-    auto* owner { nArgs >= 2 ? PyTuple_GetItem(args, 1) : PyNone() };
-    auto fgetRef { PyRef::Adopt(PyObject_GetAttr(selfObj, GetEvalAttrs().attrFget)) };
+    const auto nKw { kwargs != nullptr ? PyDict_Size(kwargs) : PySsize { 0 } };
+
+    PyRef selfHold {};
+    auto hasInst { selfObj != nullptr && nArgs >= 1 };
+    PyRef ownerHold { (selfObj != nullptr && nArgs >= 2) ? PyRef::Borrow(PyTuple_GetItem(args, 1)) : PyRef {} };
+    if (nKw > 0)
+    {
+        auto kwSnap { PyRef::Adopt(PyDict_Copy(kwargs)) };
+        if (!kwSnap)
+            return nullptr;
+        const auto nKwSnap { PyDict_Size(kwSnap.Get()) };
+        if (nKwSnap > 0)
+        {
+            auto* strType { attrs.attrSelf->obType };
+            auto needSinglePass { !AreAllKwKeysExactStrings(kwSnap.Get(), strType) };
+            if (!needSinglePass)
+            {
+                PySsize matched {};
+                auto* rawSelf { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrSelf) };
+                if (rawSelf == nullptr && PyErr_Occurred() != nullptr)
+                    return nullptr;
+                if (rawSelf != nullptr)
+                    ++matched;
+                auto* kwInst { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrInst) };
+                if (kwInst == nullptr && PyErr_Occurred() != nullptr)
+                    return nullptr;
+                if (kwInst != nullptr)
+                    ++matched;
+                auto* kwOwner { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrOwner) };
+                if (kwOwner == nullptr && PyErr_Occurred() != nullptr)
+                    return nullptr;
+                if (kwOwner != nullptr)
+                    ++matched;
+
+                if (matched == nKwSnap
+                    && !(rawSelf != nullptr && selfObj != nullptr)
+                    && !(kwInst != nullptr && hasInst)
+                    && !(kwOwner != nullptr && ownerHold))
+                {
+                    if (rawSelf != nullptr)
+                    {
+                        selfHold = PyRef::Borrow(rawSelf);
+                        selfObj = selfHold.Get();
+                    }
+                    if (kwInst != nullptr)
+                        hasInst = true;
+                    if (kwOwner != nullptr)
+                        ownerHold = PyRef::Borrow(kwOwner);
+                }
+                else
+                {
+                    needSinglePass = true;
+                }
+            }
+            if (needSinglePass)
+            {
+                PySsize pos {};
+                PyObjectPtr k {};
+                PyObjectPtr v {};
+                while (PyDict_Next(kwSnap.Get(), &pos, &k, &v) != 0)
+                {
+                    if (k == nullptr || (k->obType != strType && PyType_IsSubtype(k->obType, strType) == 0))
+                    {
+                        PyErr_SetString(PyExc_TypeError, "classproperty.__get__() keywords must be strings");
+                        return nullptr;
+                    }
+                    auto kRef { PyRef::Borrow(k) };
+                    auto vRef { PyRef::Borrow(v) };
+                    const auto eqSelf {
+                        (kRef.Get() == attrs.attrSelf) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrSelf, pyEq)
+                    };
+                    if (eqSelf < 0)
+                        return nullptr;
+                    if (eqSelf != 0)
+                    {
+                        if (selfObj != nullptr)
+                        {
+                            PyErr_SetString(PyExc_TypeError, "classproperty.__get__() got multiple values for argument 'self'.");
+                            return nullptr;
+                        }
+                        selfHold = std::move(vRef);
+                        selfObj = selfHold.Get();
+                        continue;
+                    }
+                    const auto eqInst {
+                        (kRef.Get() == attrs.attrInst) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrInst, pyEq)
+                    };
+                    if (eqInst < 0)
+                        return nullptr;
+                    if (eqInst != 0)
+                    {
+                        if (hasInst)
+                        {
+                            PyErr_SetString(PyExc_TypeError, "classproperty.__get__() got multiple values for argument 'inst'.");
+                            return nullptr;
+                        }
+                        hasInst = true;
+                        continue;
+                    }
+                    const auto eqOwner {
+                        (kRef.Get() == attrs.attrOwner) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrOwner, pyEq)
+                    };
+                    if (eqOwner < 0)
+                        return nullptr;
+                    if (eqOwner != 0)
+                    {
+                        if (ownerHold)
+                        {
+                            PyErr_SetString(PyExc_TypeError, "classproperty.__get__() got multiple values for argument 'owner'.");
+                            return nullptr;
+                        }
+                        ownerHold = std::move(vRef);
+                        continue;
+                    }
+                    PyErr_SetString(PyExc_TypeError, "classproperty.__get__() got an unexpected keyword argument.");
+                    return nullptr;
+                }
+            }
+        }
+    }
+    if (selfObj == nullptr)
+    {
+        PyErr_SetString(PyExc_TypeError, "classproperty.__get__() missing required argument 'self'.");
+        return nullptr;
+    }
+    if (nArgs > 2)
+    {
+        PyErr_SetString(PyExc_TypeError, "classproperty.__get__() takes from 2 to 3 positional arguments.");
+        return nullptr;
+    }
+    if (!hasInst)
+    {
+        PyErr_SetString(PyExc_TypeError, "classproperty.__get__() missing required argument 'inst'.");
+        return nullptr;
+    }
+
+    auto* owner { ownerHold ? ownerHold.Get() : PyNone() };
+    auto fgetRef { PyRef::Adopt(PyObject_GetAttr(selfObj, attrs.attrFget)) };
     if (!fgetRef)
         return nullptr;
     return PyObject_CallFunctionObjArgs(fgetRef.Get(), owner, nullptr);
@@ -1240,21 +1962,23 @@ auto FastClassPropertyGetDealloc(PyObjectPtr selfObj) noexcept -> void
     return AllocEvalBoundMethod(selfObj, inst, ExecClassPropertyGet);
 }
 
-/** @brief FastClassPropertyGet 直接调用 (self, inst, owner)。 */
-[[nodiscard]] auto FastClassPropertyGetCall(PyObjectPtr, PyObjectPtr args, PyObjectPtr) noexcept -> PyObjectPtr
+/** @brief FastClassPropertyGet 直接调用 (self, inst, owner=None)（兼容 self= 关键字）。 */
+[[nodiscard]] auto FastClassPropertyGetCall(PyObjectPtr selfObj, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
     const auto nArgs { PyTuple_Size(args) };
-    if (nArgs < 2)
-    {
-        PyErr_SetString(PyExc_TypeError, "classproperty.__get__() requires (self, inst, owner).");
-        return nullptr;
-    }
+    if (nArgs < 1)
+        return ExecClassPropertyGet(selfObj, nullptr, args, kwargs);
     auto* self { PyTuple_GetItem(args, 0) };
-    auto* owner { nArgs >= 3 ? PyTuple_GetItem(args, 2) : PyNone() };
-    auto fgetRef { PyRef::Adopt(PyObject_GetAttr(self, GetEvalAttrs().attrFget)) };
-    if (!fgetRef)
+    auto subArgs { PyRef::Adopt(PyTuple_New(nArgs - 1)) };
+    if (!subArgs)
         return nullptr;
-    return PyObject_CallFunctionObjArgs(fgetRef.Get(), owner, nullptr);
+    for (PySsize i { 1 }; i < nArgs; ++i)
+    {
+        auto* it { PyTuple_GetItem(args, i) };
+        PyIncRef(it);
+        PyTuple_SetItem(subArgs.Get(), i - 1, it);
+    }
+    return ExecClassPropertyGet(selfObj, self, subArgs.Get(), kwargs);
 }
 
 /** @brief FastClassPropertyGet CPython 类型对象。 */
@@ -1303,40 +2027,54 @@ struct FastIsAffordanceAvailObject
 ) noexcept -> PyObjectPtr
 {
     auto* descr { reinterpret_cast<RawPtr<FastIsAffordanceAvailObject>>(descrObj) };
+    if (descr->origFn == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastIsAffordanceAvailable has been cleared by GC.");
+        return nullptr;
+    }
     const auto& attrs { GetEvalAttrs() };
 
     PyObjectPtr ctxObj { PyNone() };
+    PyRef ctxKwHold {};
+    PyRef kwSnap {};
+    PySsize nKwSnap {};
+    if (kwargs != nullptr && PyDict_Size(kwargs) > 0)
+    {
+        kwSnap = PyRef::Adopt(PyDict_Copy(kwargs));
+        if (!kwSnap)
+            return nullptr;
+        nKwSnap = PyDict_Size(kwSnap.Get());
+    }
     const auto nArgs { PyTuple_Size(args) };
-    if (nArgs == 1 && (kwargs == nullptr || PyDict_Size(kwargs) == 0))
+    if (nArgs == 1 && nKwSnap == 0)
     {
         ctxObj = PyTuple_GetItem(args, 0);
     }
-    else if (nArgs == 0 && kwargs != nullptr && PyDict_Size(kwargs) == 1)
+    else if (nArgs == 0 && nKwSnap == 1 && AreAllKwKeysExactStrings(kwSnap.Get(), attrs.attrSelf->obType))
     {
-        auto* kwCtx { PyDict_GetItem(kwargs, attrs.attrContext) };
+        auto* kwCtx { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrContext) };
         if (kwCtx == nullptr)
-            return ForwardWithSelf(descr->origFn, clsObj, args, kwargs);
-        ctxObj = kwCtx;
+        {
+            if (PyErr_Occurred() != nullptr)
+                return nullptr;
+            return ForwardWithSelf(descr->origFn, clsObj, args, kwSnap.Get());
+        }
+        ctxKwHold = PyRef::Borrow(kwCtx);
+        ctxObj = ctxKwHold.Get();
     }
-    else if (nArgs != 0 || (kwargs != nullptr && PyDict_Size(kwargs) != 0))
+    else if (nArgs != 0 || nKwSnap != 0)
     {
-        return ForwardWithSelf(descr->origFn, clsObj, args, kwargs);
+        return ForwardWithSelf(descr->origFn, clsObj, args, kwSnap ? kwSnap.Get() : kwargs);
     }
 
-    auto shiftHeld { false };
+    // 零回调放行精确 shift_held == False；其余（True / 动态 @property / 缺失属性 / 自定义 __bool__）0 预读并以干净位置参数透传原版，
+    // 彻底杜绝 shift_held 双重求值与 CALL_FUNCTION_EX 字典别名污染
     if (ctxObj != nullptr && ctxObj != PyNone())
     {
-        auto shiftRef { PyRef::Adopt(PyObject_GetAttr(ctxObj, attrs.attrShiftHeld)) };
-        if (!shiftRef)
-            return nullptr;
-        const auto sVal { PyObject_IsTrue(shiftRef.Get()) };
-        if (sVal < 0)
-            return nullptr;
-        shiftHeld = (sVal != 0);
+        PyRef shiftVal {};
+        if (!TryPeekStaticInstanceAttr(ctxObj, attrs.attrShiftHeld, shiftVal) || shiftVal.Get() != PyFalse())
+            return PyObject_CallFunctionObjArgs(descr->origFn, clsObj, ctxObj, nullptr);
     }
-
-    if (shiftHeld)
-        return ForwardWithSelf(descr->origFn, clsObj, args, kwargs);
 
     auto dbgRef { PyRef::Adopt(PyObject_GetAttr(clsObj, attrs.attrDebug)) };
     if (!dbgRef)
@@ -1356,18 +2094,41 @@ struct FastIsAffordanceAvailObject
     return PyBool_FromLong(cheatTrue != 0 ? 0 : 1);
 }
 
-/** @brief FastIsAffordanceAvail 析构。 */
-auto FastIsAffordanceAvailDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastIsAffordanceAvail 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastIsAffordanceAvailTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastIsAffordanceAvailObject>>(selfObj) };
-    PyDecRef(self->origFn);
-    PyObject_Free(selfObj);
+    return PyVisit(self->origFn, visit, arg);
+}
+
+/** @brief FastIsAffordanceAvail 循环 GC 清理槽。 */
+[[nodiscard]] auto FastIsAffordanceAvailClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastIsAffordanceAvailObject>>(selfObj) };
+    PyClear(self->origFn);
+    return 0;
+}
+
+/** @brief FastIsAffordanceAvail 析构（遵循循环 GC 销毁顺序）。 */
+auto FastIsAffordanceAvailDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastIsAffordanceAvailClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastIsAffordanceAvail 描述符绑定（类方法语义：优先绑定 owner）。 */
 [[nodiscard]] auto FastIsAffordanceAvailDescrGet(PyObjectPtr selfObj, PyObjectPtr inst, PyObjectPtr owner) noexcept -> PyObjectPtr
 {
-    auto* clsObj { (owner != nullptr && owner != PyNone()) ? owner : (inst != nullptr ? reinterpret_cast<PyObjectPtr>(inst->obType) : nullptr) };
+    auto* clsObj {
+        (owner != nullptr && owner != PyNone())
+            ? owner
+            : ((inst != nullptr && inst != PyNone()) ? reinterpret_cast<PyObjectPtr>(inst->obType) : nullptr)
+    };
     if (clsObj == nullptr)
     {
         PyIncRef(selfObj);
@@ -1383,6 +2144,11 @@ auto FastIsAffordanceAvailDealloc(PyObjectPtr selfObj) noexcept -> void
     if (nArgs < 1)
     {
         auto* self { reinterpret_cast<RawPtr<FastIsAffordanceAvailObject>>(selfObj) };
+        if (self->origFn == nullptr)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "FastIsAffordanceAvailable has been cleared by GC.");
+            return nullptr;
+        }
         return PyObject_Call(self->origFn, args, kwargs);
     }
     auto* clsObj { PyTuple_GetItem(args, 0) };
@@ -1409,9 +2175,9 @@ inline PyTypeObject FastIsAffordanceAvailType {
     nullptr, nullptr, nullptr, nullptr,
     FastIsAffordanceAvailCall,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Zero-frame native classmethod for Interaction.is_affordance_available.",
-    nullptr, nullptr, nullptr,
+    FastIsAffordanceAvailTraverse, FastIsAffordanceAvailClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr,
     FastIsAffordanceAvailDescrGet, nullptr,
@@ -1433,27 +2199,90 @@ struct FastHasBuildBuyTagObject
     PyObject obBase;
 };
 
-/** @brief FastHasBuildBuyTag 核心执行体。 */
+/** @brief FastHasBuildBuyTag 核心执行体（单遍 CPython 3.7 语义，支持 selfObj == nullptr 时从 kwargs 提取 'self'）。 */
 [[nodiscard]] auto ExecHasBuildBuyTag(
     PyObjectPtr,
     PyObjectPtr selfObj,
     PyObjectPtr args,
-    PyObjectPtr
+    PyObjectPtr kwargs
 ) noexcept -> PyObjectPtr
 {
+    const auto& attrs { GetEvalAttrs() };
+    PyRef selfHold {};
+    if (kwargs != nullptr && PyDict_Size(kwargs) != 0)
+    {
+        auto kwSnap { PyRef::Adopt(PyDict_Copy(kwargs)) };
+        if (!kwSnap)
+            return nullptr;
+        const auto nKwSnap { PyDict_Size(kwSnap.Get()) };
+        if (nKwSnap > 0)
+        {
+            auto* strType { attrs.attrSelf->obType };
+            auto needSinglePass { true };
+            if (selfObj == nullptr && nKwSnap == 1 && AreAllKwKeysExactStrings(kwSnap.Get(), strType))
+            {
+                auto* rawSelf { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrSelf) };
+                if (rawSelf == nullptr && PyErr_Occurred() != nullptr)
+                    return nullptr;
+                if (rawSelf != nullptr)
+                {
+                    selfHold = PyRef::Borrow(rawSelf);
+                    selfObj = selfHold.Get();
+                    needSinglePass = false;
+                }
+            }
+            if (needSinglePass)
+            {
+                PySsize pos {};
+                PyObjectPtr k {};
+                PyObjectPtr v {};
+                while (PyDict_Next(kwSnap.Get(), &pos, &k, &v) != 0)
+                {
+                    if (k == nullptr || (k->obType != strType && PyType_IsSubtype(k->obType, strType) == 0))
+                    {
+                        PyErr_SetString(PyExc_TypeError, "has_build_buy_tag() keywords must be strings");
+                        return nullptr;
+                    }
+                    auto kRef { PyRef::Borrow(k) };
+                    auto vRef { PyRef::Borrow(v) };
+                    const auto eqSelf {
+                        (kRef.Get() == attrs.attrSelf) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrSelf, pyEq)
+                    };
+                    if (eqSelf < 0)
+                        return nullptr;
+                    if (eqSelf != 0)
+                    {
+                        if (selfObj != nullptr)
+                        {
+                            PyErr_SetString(PyExc_TypeError, "has_build_buy_tag() got multiple values for argument 'self'.");
+                            return nullptr;
+                        }
+                        selfHold = std::move(vRef);
+                        selfObj = selfHold.Get();
+                        continue;
+                    }
+                    PyErr_SetString(PyExc_TypeError, "has_build_buy_tag() got an unexpected keyword argument.");
+                    return nullptr;
+                }
+            }
+        }
+    }
+    if (selfObj == nullptr)
+    {
+        PyErr_SetString(PyExc_TypeError, "has_build_buy_tag() missing required argument 'self'.");
+        return nullptr;
+    }
     const auto nTags { PyTuple_Size(args) };
     if (nTags <= 0)
         return PyBool_FromLong(0);
 
-    auto bbTagsRef { PyRef::Adopt(PyObject_GetAttr(selfObj, GetEvalAttrs().attrBuildBuyTags)) };
+    auto bbTagsRef { PyRef::Adopt(PyObject_GetAttr(selfObj, attrs.attrBuildBuyTags)) };
     if (!bbTagsRef)
         return nullptr;
 
     auto* bbTags { bbTagsRef.Get() };
     if (IsAnySetObject(bbTags))
     {
-        if (PySet_Size(bbTags) == 0)
-            return PyBool_FromLong(0);
         for (PySsize i {}; i < nTags; ++i)
         {
             const auto hit { PySet_Contains(bbTags, PyTuple_GetItem(args, i)) };
@@ -1463,6 +2292,29 @@ struct FastHasBuildBuyTagObject
                 return PyBool_FromLong(1);
         }
         return PyBool_FromLong(0);
+    }
+
+    // 若 build_buy_tags 未定义有效 __contains__ 且确为可迭代的一次性迭代器（拒绝 __next__ = None），在多标签查询前单次物化为 tuple
+    PyRef materializedTags {};
+    if (nTags > 1 && bbTags->obType != &PyTuple_Type && bbTags->obType != &PyList_Type)
+    {
+        auto* containsSlot { _PyType_Lookup(bbTags->obType, attrs.attrContains) };
+        const auto hasContains { containsSlot != nullptr && containsSlot != PyNone() };
+        auto* nextSlot { _PyType_Lookup(bbTags->obType, attrs.attrNext) };
+        const auto isIterator {
+            nextSlot != nullptr && nextSlot != PyNone()
+            && bbTags->obType->tpIternext != nullptr
+            && bbTags->obType->tpIter != nullptr
+        };
+        if (!hasContains && isIterator)
+        {
+            materializedTags = PyRef::Adopt(PyObject_CallFunctionObjArgs(
+                reinterpret_cast<PyObjectPtr>(&PyTuple_Type), bbTags, nullptr
+            ));
+            if (!materializedTags)
+                return nullptr;
+            bbTags = materializedTags.Get();
+        }
     }
 
     for (PySsize i {}; i < nTags; ++i)
@@ -1493,15 +2345,12 @@ auto FastHasBuildBuyTagDealloc(PyObjectPtr selfObj) noexcept -> void
     return AllocEvalBoundMethod(selfObj, inst, ExecHasBuildBuyTag);
 }
 
-/** @brief FastHasBuildBuyTag 非绑定调用。 */
+/** @brief FastHasBuildBuyTag 非绑定调用（兼容 self= 关键字）。 */
 [[nodiscard]] auto FastHasBuildBuyTagCall(PyObjectPtr selfObj, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
     const auto nArgs { PyTuple_Size(args) };
     if (nArgs < 1)
-    {
-        PyErr_SetString(PyExc_TypeError, "has_build_buy_tag() missing self argument.");
-        return nullptr;
-    }
+        return ExecHasBuildBuyTag(selfObj, nullptr, args, kwargs);
     auto* inst { PyTuple_GetItem(args, 0) };
     auto subArgs { PyRef::Adopt(PyTuple_New(nArgs - 1)) };
     if (!subArgs)
@@ -1542,6 +2391,38 @@ inline PyTypeObject FastHasBuildBuyTagType {
 // ============================================================================
 
 /**
+ * @brief 仅提取差值在 IEEE-754 double 中仍精确无损表示的浮点或整数（|v| <= 2^52，确保 |a - b| <= 2^53 无舍入），超界大整数回退 Python 精确算术。
+ * @param obj 输入对象指针。
+ * @param outVal 成功时写入精确 double 值。
+ * @returns 为精确 float 或 |v| <= 2^52 的 int 返回 true；否则返回 false 且不遗留异常。
+ */
+[[nodiscard]] inline auto TryExtractExactCurveDouble(PyObjectPtr obj, double& outVal) noexcept -> bool
+{
+    if (obj == nullptr)
+        return false;
+    if (obj->obType == &PyFloat_Type)
+    {
+        outVal = reinterpret_cast<RawPtr<const PyFloatObject>>(obj)->obFval;
+        return true;
+    }
+    if (obj->obType == &PyLong_Type)
+    {
+        const auto v { PyLong_AsLongLong(obj) };
+        if (v == -1 && PyErr_Occurred() != nullptr)
+        {
+            PyErr_Clear();
+            return false;
+        }
+        constexpr long long maxExactInt { 1LL << 52 };
+        if (v < -maxExactInt || v > maxExactInt)
+            return false;
+        outVal = static_cast<double>(v);
+        return true;
+    }
+    return false;
+}
+
+/**
  * @brief 从二维点对象 (x, y) 零分配提取双精度坐标及原始 y 对象指针。
  * @param ptObj 点元组或列表。
  * @param outX 输出 x。
@@ -1579,7 +2460,7 @@ inline PyTypeObject FastHasBuildBuyTagType {
         return false;
     }
 
-    if (!TryFastExtractDouble(xObj, outX) || !TryFastExtractDouble(yObj, outY))
+    if (!TryExtractExactCurveDouble(xObj, outX) || !TryExtractExactCurveDouble(yObj, outY) || !(outX == outX))
         return false;
     outYObj = yObj;
     return true;
@@ -1605,16 +2486,22 @@ struct FastLinearCurveGetObject
 ) noexcept -> PyObjectPtr
 {
     auto* descr { reinterpret_cast<RawPtr<FastLinearCurveGetObject>>(descrObj) };
+    if (descr->origGetFn == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastLinearCurveGet has been cleared by GC.");
+        return nullptr;
+    }
     if (PyTuple_Size(args) != 1 || (kwargs != nullptr && PyDict_Size(kwargs) != 0))
         return ForwardWithSelf(descr->origGetFn, selfObj, args, kwargs);
 
     double val {};
-    if (!TryFastExtractDouble(PyTuple_GetItem(args, 0), val))
+    if (!TryExtractExactCurveDouble(PyTuple_GetItem(args, 0), val) || !(val == val))
         return ForwardWithSelf(descr->origGetFn, selfObj, args, kwargs);
 
-    auto ptsRef { PyRef::Adopt(PyObject_GetAttr(selfObj, GetEvalAttrs().attrPoints)) };
-    if (!ptsRef)
-        return nullptr;
+    // 纯 C 零回调读取静态 points（覆盖 EA __slots__/普通 __dict__），遇 @property 0 预读直接回退原版杜绝双重求值
+    PyRef ptsRef {};
+    if (!TryPeekStaticInstanceAttr(selfObj, GetEvalAttrs().attrPoints, ptsRef))
+        return ForwardWithSelf(descr->origGetFn, selfObj, args, kwargs);
 
     auto* pts { ptsRef.Get() };
     const auto isList { pts->obType == &PyList_Type };
@@ -1716,12 +2603,31 @@ struct FastLinearCurveGetObject
     return PyFloat_FromDouble((y2 - y1) * percent + y1);
 }
 
-/** @brief FastLinearCurveGet 析构。 */
-auto FastLinearCurveGetDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastLinearCurveGet 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastLinearCurveGetTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastLinearCurveGetObject>>(selfObj) };
-    PyDecRef(self->origGetFn);
-    PyObject_Free(selfObj);
+    return PyVisit(self->origGetFn, visit, arg);
+}
+
+/** @brief FastLinearCurveGet 循环 GC 清理槽。 */
+[[nodiscard]] auto FastLinearCurveGetClear(PyObjectPtr selfObj) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastLinearCurveGetObject>>(selfObj) };
+    PyClear(self->origGetFn);
+    return 0;
+}
+
+/** @brief FastLinearCurveGet 析构（遵循循环 GC 销毁顺序）。 */
+auto FastLinearCurveGetDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastLinearCurveGetClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastLinearCurveGet 描述符绑定。 */
@@ -1741,6 +2647,11 @@ auto FastLinearCurveGetDealloc(PyObjectPtr selfObj) noexcept -> void
     if (PyTuple_Size(args) != 2 || (kwargs != nullptr && PyDict_Size(kwargs) != 0))
     {
         auto* self { reinterpret_cast<RawPtr<FastLinearCurveGetObject>>(selfObj) };
+        if (self->origGetFn == nullptr)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "FastLinearCurveGet has been cleared by GC.");
+            return nullptr;
+        }
         return PyObject_Call(self->origGetFn, args, kwargs);
     }
     auto* inst { PyTuple_GetItem(args, 0) };
@@ -1761,9 +2672,9 @@ inline PyTypeObject FastLinearCurveGetType {
     nullptr, nullptr, nullptr, nullptr,
     FastLinearCurveGetCall,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Pure-double register native evaluator for sims4.math.LinearCurve.get.",
-    nullptr, nullptr, nullptr,
+    FastLinearCurveGetTraverse, FastLinearCurveGetClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr,
     FastLinearCurveGetDescrGet, nullptr,
@@ -1785,21 +2696,149 @@ struct FastSatisfiesDesireObject
     PyObject obBase;
 };
 
-/** @brief FastSatisfiesDesire 核心执行体。 */
+/** @brief FastSatisfiesDesire 核心执行体：严格按 CPython 3.7 单遍 (self, aop) 语义校验关键字并传播自定义 __eq__ 异常。 */
 [[nodiscard]] auto ExecSatisfiesDesire(
     PyObjectPtr,
     PyObjectPtr selfObj,
     PyObjectPtr args,
-    PyObjectPtr
+    PyObjectPtr kwargs
 ) noexcept -> PyObjectPtr
 {
-    if (PyTuple_Size(args) != 1)
+    const auto& attrs { GetEvalAttrs() };
+    const auto nArgs { PyTuple_Size(args) };
+    PyRef selfHold {};
+    PyRef kwSnap {};
+    PySsize nKwSnap {};
+    if (kwargs != nullptr && PyDict_Size(kwargs) > 0)
     {
+        kwSnap = PyRef::Adopt(PyDict_Copy(kwargs));
+        if (!kwSnap)
+            return nullptr;
+        nKwSnap = PyDict_Size(kwSnap.Get());
+    }
+    PyObjectPtr aop {};
+    PyRef aopKwHold {};
+    if (selfObj != nullptr && nArgs == 1 && nKwSnap == 0)
+    {
+        aop = PyTuple_GetItem(args, 0);
+    }
+    else if (nKwSnap > 0)
+    {
+        auto* strType { attrs.attrSelf->obType };
+        const auto hasPosAop { selfObj != nullptr && nArgs >= 1 };
+        auto needSinglePass { !AreAllKwKeysExactStrings(kwSnap.Get(), strType) };
+        if (!needSinglePass)
+        {
+            PySsize matched {};
+            auto* rawSelf { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrSelf) };
+            if (rawSelf == nullptr && PyErr_Occurred() != nullptr)
+                return nullptr;
+            if (rawSelf != nullptr)
+                ++matched;
+            auto* kwAop { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrAop) };
+            if (kwAop == nullptr && PyErr_Occurred() != nullptr)
+                return nullptr;
+            if (kwAop != nullptr)
+                ++matched;
+
+            if (matched == nKwSnap
+                && !(rawSelf != nullptr && selfObj != nullptr)
+                && !(kwAop != nullptr && hasPosAop))
+            {
+                if (rawSelf != nullptr)
+                {
+                    selfHold = PyRef::Borrow(rawSelf);
+                    selfObj = selfHold.Get();
+                }
+                if (kwAop != nullptr)
+                {
+                    aopKwHold = PyRef::Borrow(kwAop);
+                    aop = aopKwHold.Get();
+                }
+            }
+            else
+            {
+                needSinglePass = true;
+            }
+        }
+        if (needSinglePass)
+        {
+            PySsize pos {};
+            PyObjectPtr k {};
+            PyObjectPtr v {};
+            while (PyDict_Next(kwSnap.Get(), &pos, &k, &v) != 0)
+            {
+                if (k == nullptr || (k->obType != strType && PyType_IsSubtype(k->obType, strType) == 0))
+                {
+                    PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() keywords must be strings");
+                    return nullptr;
+                }
+                auto kRef { PyRef::Borrow(k) };
+                auto vRef { PyRef::Borrow(v) };
+                const auto eqSelf {
+                    (kRef.Get() == attrs.attrSelf) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrSelf, pyEq)
+                };
+                if (eqSelf < 0)
+                    return nullptr;
+                if (eqSelf != 0)
+                {
+                    if (selfObj != nullptr)
+                    {
+                        PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() got multiple values for argument 'self'.");
+                        return nullptr;
+                    }
+                    selfHold = std::move(vRef);
+                    selfObj = selfHold.Get();
+                    continue;
+                }
+                const auto eqAop {
+                    (kRef.Get() == attrs.attrAop) ? 1 : PyObject_RichCompareBool(kRef.Get(), attrs.attrAop, pyEq)
+                };
+                if (eqAop < 0)
+                    return nullptr;
+                if (eqAop != 0)
+                {
+                    if (hasPosAop || aopKwHold)
+                    {
+                        PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() got multiple values for argument 'aop'.");
+                        return nullptr;
+                    }
+                    aopKwHold = std::move(vRef);
+                    aop = aopKwHold.Get();
+                    continue;
+                }
+                PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() got an unexpected keyword argument.");
+                return nullptr;
+            }
+        }
+        if (selfObj == nullptr)
+        {
+            PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() missing required argument 'self'.");
+            return nullptr;
+        }
+        if (nArgs > 1)
+        {
+            PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() requires exactly 1 argument (aop).");
+            return nullptr;
+        }
+        if (hasPosAop)
+            aop = PyTuple_GetItem(args, 0);
+        else if (!aopKwHold)
+        {
+            PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() missing required argument 'aop'.");
+            return nullptr;
+        }
+    }
+    else
+    {
+        if (selfObj == nullptr)
+        {
+            PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() missing required argument 'self'.");
+            return nullptr;
+        }
         PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() requires exactly 1 argument (aop).");
         return nullptr;
     }
-    const auto& attrs { GetEvalAttrs() };
-    auto* aop { PyTuple_GetItem(args, 0) };
 
     auto affRef { PyRef::Adopt(PyObject_GetAttr(aop, attrs.attrAffordance)) };
     if (!affRef)
@@ -1862,18 +2901,22 @@ auto FastSatisfiesDesireDealloc(PyObjectPtr selfObj) noexcept -> void
     return AllocEvalBoundMethod(selfObj, inst, ExecSatisfiesDesire);
 }
 
-/** @brief FastSatisfiesDesire 非绑定调用。 */
+/** @brief FastSatisfiesDesire 非绑定调用（兼容 self= 关键字）。 */
 [[nodiscard]] auto FastSatisfiesDesireCall(PyObjectPtr selfObj, PyObjectPtr args, PyObjectPtr kwargs) noexcept -> PyObjectPtr
 {
-    if (PyTuple_Size(args) != 2)
-    {
-        PyErr_SetString(PyExc_TypeError, "_satisfies_active_desire() requires (self, aop).");
-        return nullptr;
-    }
+    const auto nArgs { PyTuple_Size(args) };
+    if (nArgs < 1)
+        return ExecSatisfiesDesire(selfObj, nullptr, args, kwargs);
     auto* inst { PyTuple_GetItem(args, 0) };
-    auto subArgs { PyRef::Adopt(MakeSingletonTuple(PyTuple_GetItem(args, 1))) };
+    auto subArgs { PyRef::Adopt(PyTuple_New(nArgs - 1)) };
     if (!subArgs)
         return nullptr;
+    for (PySsize i { 1 }; i < nArgs; ++i)
+    {
+        auto* it { PyTuple_GetItem(args, i) };
+        PyIncRef(it);
+        PyTuple_SetItem(subArgs.Get(), i - 1, it);
+    }
     return ExecSatisfiesDesire(selfObj, inst, subArgs.Get(), kwargs);
 }
 
@@ -1914,6 +2957,25 @@ struct FastEventProcessTestObject
     PyObjectPtr origFn;
 };
 
+/**
+ * @brief 判断 custom_keys 参数是否为已知的内置空容器（不触发 __bool__，对不可迭代假值与自定义容器一律交由 origFn 处理）。
+ */
+[[nodiscard]] inline auto IsKnownEmptyCustomKeys(PyObjectPtr ckObj, PyObjectPtr emptyTuple) noexcept -> bool
+{
+    if (ckObj == nullptr)
+        return false;
+    if (ckObj == emptyTuple)
+        return true;
+    auto* tp { ckObj->obType };
+    if (tp == &PyTuple_Type)
+        return PyTuple_Size(ckObj) == 0;
+    if (tp == &PyList_Type)
+        return PyList_Size(ckObj) == 0;
+    if (tp == &PySet_Type || tp == &PyFrozenSet_Type)
+        return PySet_Size(ckObj) == 0;
+    return false;
+}
+
 /** @brief FastEventProcessTest 核心执行体。 */
 [[nodiscard]] auto ExecEventProcessTest(
     PyObjectPtr descrObj,
@@ -1923,43 +2985,96 @@ struct FastEventProcessTestObject
 ) noexcept -> PyObjectPtr
 {
     auto* descr { reinterpret_cast<RawPtr<FastEventProcessTestObject>>(descrObj) };
+    if (descr->origFn == nullptr)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "FastEventProcessTestEvent has been cleared by GC.");
+        return nullptr;
+    }
     const auto& attrs { GetEvalAttrs() };
     const auto nArgs { PyTuple_Size(args) };
+    const auto canFastPath { nArgs == 2 || nArgs == 3 };
 
-    if (nArgs >= 2)
+    PyRef kwSnap {};
+    PySsize nKwSnap {};
+    if (canFastPath)
     {
-        // 判断 custom_keys 是否为空（位置第 3 参或 kwargs['custom_keys']）
-        auto hasCustomKeys { false };
-        if (nArgs >= 3)
+        // 先独立快照再检精确 str 键与位置/具名冲突（允许 EA 实机 69+ 处携带任意业务 **kwargs 如 interaction/old_mood/sim_id 的无 custom_keys 高频事件直接零监听短路）
+        if (kwargs != nullptr && PyDict_Size(kwargs) > 0)
         {
-            const auto ckTruth { PyObject_IsTrue(PyTuple_GetItem(args, 2)) };
-            if (ckTruth < 0)
+            kwSnap = PyRef::Adopt(PyDict_Copy(kwargs));
+            if (!kwSnap)
                 return nullptr;
-            hasCustomKeys = (ckTruth != 0);
+            nKwSnap = PyDict_Size(kwSnap.Get());
         }
-        else if (kwargs != nullptr)
+
+        auto hasCustomKeys { false };
+        auto allowFast { true };
+        if (nKwSnap > 0)
         {
-            auto* ckObj { PyDict_GetItem(kwargs, attrs.attrCustomKeys) };
-            if (ckObj != nullptr)
+            if (!AreAllKwKeysExactStrings(kwSnap.Get(), attrs.attrSelf->obType))
             {
-                const auto ckTruth { PyObject_IsTrue(ckObj) };
-                if (ckTruth < 0)
+                allowFast = false;
+            }
+            else
+            {
+                const auto dictHasKey {
+                    [](PyObjectPtr d, PyObjectPtr k, bool& outErr) noexcept -> bool
+                    {
+                        if (outErr)
+                            return false;
+                        auto* v { PyDict_GetItemWithError(d, k) };
+                        if (v != nullptr)
+                            return true;
+                        if (PyErr_Occurred() != nullptr)
+                            outErr = true;
+                        return false;
+                    }
+                };
+                auto kwErr { false };
+                const auto hasConflict {
+                    dictHasKey(kwSnap.Get(), attrs.attrSelf, kwErr)
+                    || dictHasKey(kwSnap.Get(), attrs.attrSimInfo, kwErr)
+                    || dictHasKey(kwSnap.Get(), attrs.attrEventType, kwErr)
+                    || (nArgs == 3 && dictHasKey(kwSnap.Get(), attrs.attrCustomKeys, kwErr))
+                };
+                if (kwErr)
                     return nullptr;
-                hasCustomKeys = (ckTruth != 0);
+                if (hasConflict)
+                    allowFast = false;
             }
         }
 
-        if (!hasCustomKeys)
+        if (allowFast)
         {
-            auto cbMapRef { PyRef::Adopt(PyObject_GetAttr(selfObj, attrs.attrTestEventCallbackMap)) };
-            if (!cbMapRef)
-                return nullptr;
-            if (PyType_IsSubtype(cbMapRef.Get()->obType, &PyDict_Type) != 0)
+            if (nArgs == 3)
             {
+                hasCustomKeys = !IsKnownEmptyCustomKeys(PyTuple_GetItem(args, 2), attrs.emptyTuple);
+            }
+            else if (nKwSnap > 0)
+            {
+                auto* ckObj { PyDict_GetItemWithError(kwSnap.Get(), attrs.attrCustomKeys) };
+                if (ckObj == nullptr && PyErr_Occurred() != nullptr)
+                    return nullptr;
+                if (ckObj != nullptr)
+                    hasCustomKeys = !IsKnownEmptyCustomKeys(ckObj, attrs.emptyTuple);
+            }
+        }
+
+        if (allowFast && !hasCustomKeys)
+        {
+            // 纯 C 零回调读取静态 _test_event_callback_map，遇 @property 0 预读直接回退 origFn 杜绝双重求值
+            PyRef cbMapRef {};
+            if (TryPeekStaticInstanceAttr(selfObj, attrs.attrTestEventCallbackMap, cbMapRef)
+                && PyType_IsSubtype(cbMapRef.Get()->obType, &PyDict_Type) != 0)
+            {
+                auto* evType { PyTuple_GetItem(args, 1) };
+                // 空字典且事件为普通整数时，无需分配临时键。其余保留哈希与异常语义。
+                if (cbMapRef.Get()->obType == &PyDict_Type && evType->obType == &PyLong_Type
+                    && PyDict_Size(cbMapRef.Get()) == 0)
+                    return ReturnPyNone();
                 auto keyTup { PyRef::Adopt(PyTuple_New(2)) };
                 if (!keyTup)
                     return nullptr;
-                auto* evType { PyTuple_GetItem(args, 1) };
                 auto* pyNone { PyNone() };
                 PyIncRef(evType);
                 PyIncRef(pyNone);
@@ -1990,15 +3105,34 @@ struct FastEventProcessTestObject
         }
     }
 
-    return ForwardWithSelf(descr->origFn, selfObj, args, kwargs);
+    return ForwardWithSelf(descr->origFn, selfObj, args, kwSnap ? kwSnap.Get() : kwargs);
 }
 
-/** @brief FastEventProcessTest 析构。 */
-auto FastEventProcessTestDealloc(PyObjectPtr selfObj) noexcept -> void
+/** @brief FastEventProcessTest 循环 GC 遍历槽。 */
+[[nodiscard]] auto FastEventProcessTestTraverse(
+    PyObjectPtr selfObj,
+    RawPtr<VisitProc> visit,
+    RawPtr<void> arg
+) noexcept -> int
+{
+    auto* self { reinterpret_cast<RawPtr<FastEventProcessTestObject>>(selfObj) };
+    return PyVisit(self->origFn, visit, arg);
+}
+
+/** @brief FastEventProcessTest 循环 GC 清理槽。 */
+[[nodiscard]] auto FastEventProcessTestClear(PyObjectPtr selfObj) noexcept -> int
 {
     auto* self { reinterpret_cast<RawPtr<FastEventProcessTestObject>>(selfObj) };
     PyClear(self->origFn);
-    PyObject_Free(selfObj);
+    return 0;
+}
+
+/** @brief FastEventProcessTest 析构（遵循循环 GC 销毁顺序）。 */
+auto FastEventProcessTestDealloc(PyObjectPtr selfObj) noexcept -> void
+{
+    PyObject_GC_UnTrack(selfObj);
+    static_cast<void>(FastEventProcessTestClear(selfObj));
+    PyObject_GC_Del(selfObj);
 }
 
 /** @brief FastEventProcessTest 描述符绑定。 */
@@ -2019,6 +3153,11 @@ auto FastEventProcessTestDealloc(PyObjectPtr selfObj) noexcept -> void
     if (nArgs < 1)
     {
         auto* self { reinterpret_cast<RawPtr<FastEventProcessTestObject>>(selfObj) };
+        if (self->origFn == nullptr)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "FastEventProcessTestEvent has been cleared by GC.");
+            return nullptr;
+        }
         return PyObject_Call(self->origFn, args, kwargs);
     }
     auto* inst { PyTuple_GetItem(args, 0) };
@@ -2045,9 +3184,9 @@ inline PyTypeObject FastEventProcessTestType {
     nullptr, nullptr, nullptr, nullptr,
     FastEventProcessTestCall,
     nullptr, nullptr, nullptr, nullptr,
-    tpFlagsDefault,
+    tpFlagsDefaultGc,
     "Zero-subscriber fast-path for EventManagerService._process_test_event.",
-    nullptr, nullptr, nullptr,
+    FastEventProcessTestTraverse, FastEventProcessTestClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr,
     FastEventProcessTestDescrGet, nullptr,
@@ -2088,6 +3227,11 @@ inline PyTypeObject FastEventProcessTestType {
     bool isStaticMode
 ) noexcept -> PyObjectPtr
 {
+    if (!IsAnySetObject(sharedTypesSet))
+    {
+        PyErr_SetString(PyExc_TypeError, "sharedTypesSet must be a set or frozenset.");
+        return nullptr;
+    }
     auto* raw { PyType_GenericAlloc(&FastSharedParticipantsType, 0) };
     if (raw == nullptr)
         return nullptr;
@@ -2111,6 +3255,11 @@ inline PyTypeObject FastEventProcessTestType {
     PyObjectPtr origFn
 ) noexcept -> PyObjectPtr
 {
+    if (!IsAnySetObject(sourceSet) || !IsAnySetObject(targetSet))
+    {
+        PyErr_SetString(PyExc_TypeError, "sourceSet and targetSet must be sets or frozensets.");
+        return nullptr;
+    }
     auto* raw { PyType_GenericAlloc(&FastDoubleObjGetPartType, 0) };
     if (raw == nullptr)
         return nullptr;
@@ -2140,6 +3289,22 @@ inline PyTypeObject FastEventProcessTestType {
     PyObjectPtr targetSet
 ) noexcept -> PyObjectPtr
 {
+    if (resolverModDict == nullptr || PyType_IsSubtype(resolverModDict->obType, &PyDict_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "resolverModDict must be a dict.");
+        return nullptr;
+    }
+    if (!IsAnySetObject(singleTypesSet))
+    {
+        PyErr_SetString(PyExc_TypeError, "singleTypesSet must be a set or frozenset.");
+        return nullptr;
+    }
+    if ((sourceSet != nullptr && sourceSet != PyNone() && !IsAnySetObject(sourceSet))
+        || (targetSet != nullptr && targetSet != PyNone() && !IsAnySetObject(targetSet)))
+    {
+        PyErr_SetString(PyExc_TypeError, "sourceSet and targetSet must be sets, frozensets, or None.");
+        return nullptr;
+    }
     auto* raw { PyType_GenericAlloc(&FastResolverCallType, 0) };
     if (raw == nullptr)
         return nullptr;

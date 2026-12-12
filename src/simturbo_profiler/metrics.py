@@ -4,6 +4,7 @@ SimTurbo Profiler (L0) - 低开销实机帧耗时与子系统分账统计器
 """
 import collections
 import datetime
+import math
 import os
 import sys
 import time
@@ -152,7 +153,7 @@ class PhaseMetrics(object):
     def percentile_bucket_ms(self, pct):
         if self.active_frames <= 0:
             return "<2ms"
-        target = int(self.active_frames * pct)
+        target = max(1, int(math.ceil(self.active_frames * pct)))
         acc = 0
         for i, cnt in enumerate(self.buckets):
             acc += cnt
@@ -186,9 +187,10 @@ class ProfilerStore(object):
         self.phases = []
         init_name = "BASELINE"
         try:
-            from simturbo_l1.config import CONFIG as L1_CFG
-            if L1_CFG.enabled:
-                init_name = "L1_L2_ON" if L1_CFG.native_l2 else "L1_ON"
+            cfg_mod = sys.modules.get("simturbo_l1.config")
+            l1_cfg = getattr(cfg_mod, "CONFIG", None) if cfg_mod is not None else None
+            if l1_cfg is not None and l1_cfg.enabled:
+                init_name = "L1_L2_ON" if l1_cfg.native_l2 else "L1_ON"
         except Exception:
             pass
         self.current = PhaseMetrics(init_name)

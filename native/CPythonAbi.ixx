@@ -92,6 +92,21 @@ using GetterFunc = auto(PyObjectPtr, RawPtr<void>) -> PyObjectPtr;
 using SetterFunc = auto(PyObjectPtr, PyObjectPtr, RawPtr<void>) -> int;
 
 /**
+ * @brief CPython 循环 GC 访问回调类型（visitproc）。
+ */
+using VisitProc = auto(PyObjectPtr, RawPtr<void>) -> int;
+
+/**
+ * @brief CPython 循环 GC 遍历槽回调类型（traverseproc）。
+ */
+using TraverseProc = auto(PyObjectPtr, RawPtr<VisitProc>, RawPtr<void>) -> int;
+
+/**
+ * @brief CPython 循环 GC 清理槽回调类型（inquiry）。
+ */
+using InquiryProc = auto(PyObjectPtr) -> int;
+
+/**
  * @brief CPython 3.7.0 x64 Release 标准对象头（16 字节）。
  */
 struct PyObject
@@ -280,9 +295,9 @@ struct PyTypeObject
     /** @brief 类型文档（offset 176）。 */
     RawPtr<const char> tpDoc;
     /** @brief GC 遍历（offset 184）。 */
-    RawPtr<void> tpTraverse;
+    RawPtr<TraverseProc> tpTraverse;
     /** @brief GC 清理（offset 192）。 */
-    RawPtr<void> tpClear;
+    RawPtr<InquiryProc> tpClear;
     /** @brief 富比较（offset 200）。 */
     RawPtr<void> tpRichcompare;
     /** @brief 弱引用链偏移（offset 208）。 */
@@ -338,6 +353,7 @@ struct PyTypeObject
 static_assert(sizeof(PyTypeObject) == 400, "CPython 3.7 x64 Release PyTypeObject must be exactly 400 bytes.");
 static_assert(offsetof(PyTypeObject, tpDealloc) == 48, "tp_dealloc offset mismatch.");
 static_assert(offsetof(PyTypeObject, tpCall) == 128, "tp_call offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpGetattro) == 144, "tp_getattro offset mismatch.");
 static_assert(offsetof(PyTypeObject, tpFlags) == 168, "tp_flags offset mismatch.");
 static_assert(offsetof(PyTypeObject, tpDoc) == 176, "tp_doc offset mismatch.");
 static_assert(offsetof(PyTypeObject, tpWeaklistoffset) == 208, "tp_weaklistoffset offset mismatch.");
@@ -346,6 +362,7 @@ static_assert(offsetof(PyTypeObject, tpIternext) == 224, "tp_iternext offset mis
 static_assert(offsetof(PyTypeObject, tpGetset) == 248, "tp_getset offset mismatch.");
 static_assert(offsetof(PyTypeObject, tpDescrGet) == 272, "tp_descr_get offset mismatch.");
 static_assert(offsetof(PyTypeObject, tpDescrSet) == 280, "tp_descr_set offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpVersionTag) == 384, "tp_version_tag offset mismatch.");
 
 /** @brief CPython 3.7 模块 ABI 版本号。 */
 inline constexpr auto pyApiVersion { 1013 };
@@ -359,6 +376,9 @@ inline constexpr auto methNoargs { 0x0004 };
 /** @brief PyTypeObject 默认标志位（CPython 3.7：Py_TPFLAGS_HAVE_VERSION_TAG）。 */
 inline constexpr unsigned long tpFlagsDefault { (1UL << 18) };
 
+/** @brief PyTypeObject 版本号有效标志位（CPython 3.7：Py_TPFLAGS_VALID_VERSION_TAG；PyType_Modified 仅清除此位而不清零 tp_version_tag）。 */
+inline constexpr unsigned long tpFlagsValidVersionTag { (1UL << 19) };
+
 /** @brief PyTypeObject 循环 GC 标志位（CPython 3.7：Py_TPFLAGS_HAVE_GC）。 */
 inline constexpr unsigned long tpFlagsHaveGc { (1UL << 14) };
 
@@ -370,6 +390,18 @@ inline constexpr auto pyBufSimple { 0 };
 
 /** @brief PyObject_GetBuffer 带格式描述符的缓冲标志（PyBUF_FORMAT）。 */
 inline constexpr auto pyBufFormat { 0x0004 };
+
+/** @brief PyObject_GetBuffer 维度形状标志（PyBUF_ND）。 */
+inline constexpr auto pyBufNd { 0x0008 };
+
+/** @brief PyObject_GetBuffer 步长标志（PyBUF_STRIDES）。 */
+inline constexpr auto pyBufStrides { 0x0010 | pyBufNd };
+
+/** @brief PyObject_GetBuffer C 连续布局标志（PyBUF_C_CONTIGUOUS）。 */
+inline constexpr auto pyBufCContiguous { 0x0020 | pyBufStrides };
+
+/** @brief PyObject_GetBuffer C 连续 + 格式描述符组合标志（严格校验维度与步长）。 */
+inline constexpr auto pyBufCContiguousFormat { pyBufCContiguous | pyBufFormat };
 
 /** @brief PyObject_RichCompareBool 小于比较操作符（CPython 3.7 Py_LT）。 */
 inline constexpr auto pyLt { 0 };
@@ -397,6 +429,12 @@ extern "C"
     __declspec(dllimport) extern PyTypeObject PyLong_Type;
     __declspec(dllimport) extern PyTypeObject PySet_Type;
     __declspec(dllimport) extern PyTypeObject PyFrozenSet_Type;
+    __declspec(dllimport) extern PyTypeObject PyClassMethod_Type;
+    __declspec(dllimport) extern PyTypeObject PyMethod_Type;
+    __declspec(dllimport) extern PyTypeObject PyMemberDescr_Type;
+    __declspec(dllimport) extern PyTypeObject PyGetSetDescr_Type;
+    __declspec(dllimport) extern PyTypeObject PyProperty_Type;
+    __declspec(dllimport) extern PyTypeObject _PyWeakref_RefType;
 
     __declspec(dllimport) auto _Py_Dealloc(PyObjectPtr obj) -> void;
 
@@ -413,6 +451,7 @@ extern "C"
     __declspec(dllimport) auto PyEval_RestoreThread(PyThreadStatePtr state) -> void;
 
     __declspec(dllimport) auto PyDict_New() -> PyObjectPtr;
+    __declspec(dllimport) auto PyDict_Copy(PyObjectPtr dict) -> PyObjectPtr;
     __declspec(dllimport) auto PyDict_GetItem(PyObjectPtr dict, PyObjectPtr key) -> PyObjectPtr;
     __declspec(dllimport) auto PyDict_GetItemWithError(PyObjectPtr dict, PyObjectPtr key) -> PyObjectPtr;
     __declspec(dllimport) auto PyDict_GetItemString(PyObjectPtr dict, RawPtr<const char> key) -> PyObjectPtr;
@@ -449,6 +488,9 @@ extern "C"
     __declspec(dllimport) auto PyObject_GetAttr(PyObjectPtr obj, PyObjectPtr name) -> PyObjectPtr;
     __declspec(dllimport) auto PyObject_SetAttr(PyObjectPtr obj, PyObjectPtr name, PyObjectPtr val) -> int;
     __declspec(dllimport) auto PyObject_HasAttr(PyObjectPtr obj, PyObjectPtr name) -> int;
+    __declspec(dllimport) auto PyObject_GetItem(PyObjectPtr obj, PyObjectPtr key) -> PyObjectPtr;
+    __declspec(dllimport) auto _PyObject_GetDictPtr(PyObjectPtr obj) -> RawPtr<PyObjectPtr>;
+    __declspec(dllimport) auto _PyType_Lookup(PyTypePtr type, PyObjectPtr name) -> PyObjectPtr;
     __declspec(dllimport) auto PyObject_IsTrue(PyObjectPtr obj) -> int;
     __declspec(dllimport) auto PyObject_Length(PyObjectPtr obj) -> PySsize;
     __declspec(dllimport) auto PyObject_GetIter(PyObjectPtr obj) -> PyObjectPtr;
@@ -459,6 +501,8 @@ extern "C"
     __declspec(dllimport) auto PySet_Add(PyObjectPtr set, PyObjectPtr key) -> int;
     __declspec(dllimport) auto PySet_Size(PyObjectPtr anyset) -> PySsize;
     __declspec(dllimport) auto PySet_Contains(PyObjectPtr anyset, PyObjectPtr key) -> int;
+    /** @brief CPython 3.7 集合扫描接口。返回借用引用，仅对保活的精确 frozenset 使用。 */
+    __declspec(dllimport) auto _PySet_NextEntry(PyObjectPtr set, PySsize* pos, PyObjectPtr* key, PyHash* hash) -> int;
     __declspec(dllimport) auto PySequence_Contains(PyObjectPtr seq, PyObjectPtr value) -> int;
     __declspec(dllimport) auto PyNumber_Add(PyObjectPtr o1, PyObjectPtr o2) -> PyObjectPtr;
     __declspec(dllimport) auto PyObject_IsInstance(PyObjectPtr inst, PyObjectPtr cls) -> int;
@@ -619,6 +663,24 @@ inline auto PyClear(PyObjectPtr& field) noexcept -> void
 {
     auto* old { std::exchange(field, nullptr) };
     PyDecRef(old);
+}
+
+/**
+ * @brief 遵循 CPython Py_VISIT 协议访问单个子对象引用。
+ * @param obj 待访问子对象指针（可为 nullptr）。
+ * @param visit GC 访问回调。
+ * @param arg GC 回调透传上下文。
+ * @returns 访问回调非零时透传该非零值，否则返回 0。
+ */
+[[nodiscard]] inline auto PyVisit(PyObjectPtr obj, RawPtr<VisitProc> visit, RawPtr<void> arg) noexcept -> int
+{
+    if (obj != nullptr)
+    {
+        const auto res { visit(obj, arg) };
+        if (res != 0)
+            return res;
+    }
+    return 0;
 }
 
 /**
@@ -830,4 +892,171 @@ private:
     /** @brief 保存的线程状态句柄。 */
     PyThreadStatePtr savedState {};
 };
+
+/**
+ * @brief CPython 3.7 标准对象属性访问协议元数据（区分原生 object.__getattribute__ 与仅定义 __getattr__ 的 slot_tp_getattr_hook）。
+ */
+struct StandardGetattroInfo
+{
+    /** @brief "__getattribute__" 驻留字符串。 */
+    PyObjectPtr attrGetattribute {};
+    /** @brief PyBaseObject_Type 原生 __getattribute__ 描述符单例。 */
+    PyObjectPtr baseGetattributeDescr {};
+    /** @brief CPython 3.7 为仅定义 __getattr__ 的堆类型安装的唯一 slot_tp_getattr_hook 函数指针。 */
+    RawPtr<void> slotTpGetattrHook {};
+
+    /**
+     * @brief 校验协议元数据全部初始化成功。
+     * @returns 全部非空返回 true。
+     */
+    [[nodiscard]] constexpr auto IsReady() const noexcept -> bool
+    {
+        return attrGetattribute != nullptr && baseGetattributeDescr != nullptr && slotTpGetattrHook != nullptr;
+    }
+};
+
+/**
+ * @brief 获取并一次性探测 CPython 3.7 slot_tp_getattr_hook 精确函数地址与原生 __getattribute__ 描述符。
+ * @note 构造一次性探针类型 type("_SimTurboGetattrProbe", (object,), {"__getattr__": object}) 并立即释放；
+ *       先填满 basesRef 再分配后续对象，保证零 <NULL> 元组槽位跨越 GC 窗口。
+ */
+[[nodiscard]] inline auto GetStandardGetattroInfo() noexcept -> StandardGetattroInfo&
+{
+    static StandardGetattroInfo info {};
+    if (info.slotTpGetattrHook == nullptr)
+    {
+        if (info.attrGetattribute == nullptr)
+            info.attrGetattribute = PyUnicode_InternFromString("__getattribute__");
+        if (info.attrGetattribute != nullptr && info.baseGetattributeDescr == nullptr)
+            info.baseGetattributeDescr = _PyType_Lookup(&PyBaseObject_Type, info.attrGetattribute);
+        if (info.attrGetattribute != nullptr && info.baseGetattributeDescr != nullptr)
+        {
+            auto basesRef { PyRef::Adopt(PyTuple_New(1)) };
+            auto* baseObjType { reinterpret_cast<PyObjectPtr>(&PyBaseObject_Type) };
+            if (basesRef)
+            {
+                PyIncRef(baseObjType);
+                PyTuple_SetItem(basesRef.Get(), 0, baseObjType);
+            }
+            auto nameRef { PyRef::Adopt(PyUnicode_FromString("_SimTurboGetattrProbe")) };
+            auto nsRef { PyRef::Adopt(PyDict_New()) };
+            auto getattrKey { PyRef::Adopt(PyUnicode_FromString("__getattr__")) };
+            if (basesRef && nameRef && nsRef && getattrKey)
+            {
+                if (PyDict_SetItem(nsRef.Get(), getattrKey.Get(), baseObjType) == 0)
+                {
+                    auto probeRef { PyRef::Adopt(PyObject_CallFunctionObjArgs(
+                        reinterpret_cast<PyObjectPtr>(&PyType_Type),
+                        nameRef.Get(),
+                        basesRef.Get(),
+                        nsRef.Get(),
+                        nullptr
+                    )) };
+                    if (probeRef && IsPyTypeObject(probeRef.Get()))
+                    {
+                        auto* probeType { reinterpret_cast<PyTypePtr>(probeRef.Get()) };
+                        if (probeType->tpGetattro != nullptr && probeType->tpGetattro != PyBaseObject_Type.tpGetattro)
+                            info.slotTpGetattrHook = probeType->tpGetattro;
+                    }
+                    else
+                    {
+                        PyErr_Clear();
+                    }
+                }
+                else
+                {
+                    PyErr_Clear();
+                }
+            }
+            else
+            {
+                PyErr_Clear();
+            }
+        }
+    }
+    return info;
+}
+
+/**
+ * @brief 判断实例类型是否保持标准 object.__getattribute__ 属性查找顺序（允许 EA ComponentContainer / ProxyObject 等仅定义 __getattr__ 的类型）。
+ * @note 仅当调用方随后在实例 __dict__ 或类 MRO 上确有静态命中时才可短路（slot_tp_getattr_hook 仅在 AttributeError 时调用 __getattr__）；
+ *       覆写 Python __getattribute__、自定义 C tp_getattro 及 type 元类实例均严格返回 false。
+ */
+[[nodiscard]] inline auto HasStandardObjectGetattro(PyTypePtr tp) noexcept -> bool
+{
+    if (tp == nullptr)
+        return false;
+    if (tp->tpGetattro == PyBaseObject_Type.tpGetattro)
+        return true;
+    const auto& info { GetStandardGetattroInfo() };
+    if (info.slotTpGetattrHook != nullptr && tp->tpGetattro == info.slotTpGetattrHook)
+        return _PyType_Lookup(tp, info.attrGetattribute) == info.baseGetattributeDescr;
+    return false;
+}
+
+/**
+ * @brief 纯 C 零 Python 回调读取对象静态属性（共享基础工具）。
+ * @details 支持普通实例 __dict__、官方 PyMemberDescr_Type (__slots__)、非描述符类属性及仅定义 __getattr__ 的标准类；
+ *          当 allowGetSet 为 true 时额外放行原生 C PyGetSetDescr_Type（如 EA C++ BaseSimInfo.age），
+ *          但始终严格拒绝 Python @property / 自定义描述符 / 覆写 __getattribute__，杜绝回退前双重求值。
+ *          若底层描述符抛非 AttributeError 异常，保留挂起异常并返回 false。
+ */
+[[nodiscard]] inline auto TryPeekStaticInstanceAttr(
+    PyObjectPtr obj,
+    PyObjectPtr attrName,
+    PyRef& outVal,
+    bool allowGetSet = false
+) noexcept -> bool
+{
+    outVal.Reset();
+    if (obj == nullptr || !HasStandardObjectGetattro(obj->obType))
+        return false;
+    auto* descr { _PyType_Lookup(obj->obType, attrName) };
+    if (descr != nullptr && descr->obType != nullptr)
+    {
+        if (descr->obType->tpDescrGet != nullptr || descr->obType->tpDescrSet != nullptr)
+        {
+            const auto isSafeNativeDescr {
+                descr->obType == &PyMemberDescr_Type
+                || (allowGetSet && descr->obType == &PyGetSetDescr_Type)
+            };
+            if (isSafeNativeDescr && descr->obType->tpDescrGet != nullptr)
+            {
+                auto slotVal { PyRef::Adopt(descr->obType->tpDescrGet(
+                    descr, obj, reinterpret_cast<PyObjectPtr>(obj->obType)
+                )) };
+                if (!slotVal)
+                {
+                    if (PyErr_Occurred() != nullptr && PyErr_ExceptionMatches(PyExc_AttributeError) != 0)
+                        PyErr_Clear();
+                    return false;
+                }
+                outVal = std::move(slotVal);
+                return true;
+            }
+            return false;
+        }
+    }
+    auto* dictPtr { _PyObject_GetDictPtr(obj) };
+    if (dictPtr != nullptr && *dictPtr != nullptr)
+    {
+        auto* instVal { PyDict_GetItemWithError(*dictPtr, attrName) };
+        if (instVal == nullptr && PyErr_Occurred() != nullptr)
+        {
+            PyErr_Clear();
+            return false;
+        }
+        if (instVal != nullptr)
+        {
+            outVal = PyRef::Borrow(instVal);
+            return true;
+        }
+    }
+    if (descr != nullptr)
+    {
+        outVal = PyRef::Borrow(descr);
+        return true;
+    }
+    return false;
+}
 }

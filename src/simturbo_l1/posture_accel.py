@@ -21,16 +21,29 @@ _INSTALLED = False
 _CACHE = {}
 _MAX_CACHE_ENTRIES = 128
 _TTL_SEC = 0.35
+_SWEEP_COUNTER = 0
 
 
-def _make_identity_guard(obj):
-    """构造防指针地址复用 ABA 的弱引用守卫；不支持弱引用的短生命周期对象退回 None 标识并禁用复用命中。"""
+def _make_identity_guard(obj, allow_immutable_value=False):
+    """
+    构造防指针地址复用 ABA 的对象守卫：
+      - kind=0: None
+      - kind=1: weakref 弱引用守卫（零强引用）
+      - kind=3: 不可变可哈希值对象（如 EA ImmutableSlots tuple 子类），由缓存键按 (type, value) 精确区分
+      - kind=2: 不支持弱引用且不可按值缓存，禁止写入缓存
+    """
     if obj is None:
         return (0, None)
     try:
         return (1, weakref.ref(obj))
     except TypeError:
-        return (2, obj)
+        if allow_immutable_value and isinstance(obj, (tuple, frozenset)):
+            try:
+                hash(obj)
+                return (3, None)
+            except TypeError:
+                return (2, None)
+        return (2, None)
 
 
 def _guard_matches(guard, obj):
@@ -39,14 +52,28 @@ def _guard_matches(guard, obj):
         return obj is None
     if kind == 1:
         return ref() is obj
-    return ref is obj
+    if kind == 3:
+        return True
+    return False
+
+
+def _sweep_expired(now):
+    """惰性淘汰超时或弱引用已消亡的缓存条目，防止死亡对象残留。"""
+    dead = [
+        k for k, v in _CACHE.items()
+        if (now - v[0]) > _TTL_SEC
+        or (v[2][0] == 1 and v[2][1]() is None)
+        or (v[3][0] == 1 and v[3][1]() is None)
+    ]
+    for k in dead:
+        _CACHE.pop(k, None)
 
 
 def clear_posture_cache():
     _CACHE.clear()
 
 
-def _build_cache_key(sim, affinity_data, use_cur, sims_to_consider):
+def _build_cache_key(sim, affinity_data, use_cur, sims_to_consider, aff_guard=None):
     sim_id = getattr(sim, "id", id(sim))
     pos = getattr(sim, "position", None)
     if pos is not None:
@@ -63,7 +90,13 @@ def _build_cache_key(sim, affinity_data, use_cur, sims_to_consider):
         sims_key = frozenset(getattr(s, "id", id(s)) for s in sims_to_consider)
     else:
         sims_key = ()
-    aff_key = id(affinity_data) if affinity_data is not None else 0
+    if affinity_data is None:
+        aff_key = (0, None)
+    elif aff_guard is not None and aff_guard[0] == 3:
+        # EA TunableSimAffinityPostureScoringData 为不可弱引用的 ImmutableSlots(tuple 子类)，按 (type, value) 精确键化
+        aff_key = (3, type(affinity_data), affinity_data)
+    else:
+        aff_key = (1, id(affinity_data))
     return (sim_id, px, pz, lvl, posture_id, is_moving, bool(use_cur), sims_key, aff_key)
 
 
@@ -88,40 +121,44 @@ def install():
     def _cached_build_relationship_bonuses(*args, **kwargs):
         if not CONFIG.is_active("posture_cache"):
             return unwrapped(*args, **kwargs)
+
+        offset = 1 if is_cls else 0
+        if len(args) <= offset:
+            return unwrapped(*args, **kwargs)
+        # 在回退 try/except 之外物化一次性生成器，确保迭代器业务异常原样传播，绝不吞异常并在耗尽生成器上重跑
+        sims_to_consider = args[offset + 3] if len(args) > offset + 3 else kwargs.get("sims_to_consider", None)
+        if sims_to_consider is not None and not isinstance(sims_to_consider, (set, frozenset, list, tuple)):
+            sims_to_consider = tuple(sims_to_consider)
+            if len(args) > offset + 3:
+                args = args[:offset + 3] + (sims_to_consider,) + args[offset + 4:]
+            else:
+                kwargs = dict(kwargs)
+                kwargs["sims_to_consider"] = sims_to_consider
+
         ckey = None
         affinity_data = None
         cur_posture = None
+        aff_guard = None
         now = 0.0
         try:
-            offset = 1 if is_cls else 0
-            if len(args) <= offset:
-                return unwrapped(*args, **kwargs)
             sim = args[offset]
             affinity_data = args[offset + 1] if len(args) > offset + 1 else kwargs.get("sim_affinity_posture_scoring_data")
             use_cur = args[offset + 2] if len(args) > offset + 2 else kwargs.get("use_current_position_for_none", False)
-            sims_to_consider = args[offset + 3] if len(args) > offset + 3 else kwargs.get("sims_to_consider", None)
-
-            # 若 sims_to_consider 为一次性生成器（非集合/列表/元组），转为 tuple 以便键化且不耗尽原迭代器
-            if sims_to_consider is not None and not isinstance(sims_to_consider, (set, frozenset, list, tuple)):
-                sims_to_consider = tuple(sims_to_consider)
-                if len(args) > offset + 3:
-                    args = args[:offset + 3] + (sims_to_consider,) + args[offset + 4:]
-                else:
-                    kwargs = dict(kwargs)
-                    kwargs["sims_to_consider"] = sims_to_consider
 
             cur_posture = getattr(sim, "posture", None)
-            ckey = _build_cache_key(sim, affinity_data, use_cur, sims_to_consider)
-            now = time.perf_counter()
-            entry = _CACHE.get(ckey)
-            if (
-                entry is not None
-                and (now - entry[0]) <= _TTL_SEC
-                and _guard_matches(entry[2], affinity_data)
-                and _guard_matches(entry[3], cur_posture)
-            ):
-                CONFIG.record_stat("posture_rel_bonus_hits", 1)
-                return dict(entry[1])
+            aff_guard = _make_identity_guard(affinity_data, allow_immutable_value=True)
+            if aff_guard[0] != 2:
+                ckey = _build_cache_key(sim, affinity_data, use_cur, sims_to_consider, aff_guard=aff_guard)
+                now = time.perf_counter()
+                entry = _CACHE.get(ckey)
+                if (
+                    entry is not None
+                    and (now - entry[0]) <= _TTL_SEC
+                    and _guard_matches(entry[2], affinity_data)
+                    and _guard_matches(entry[3], cur_posture)
+                ):
+                    CONFIG.record_stat("posture_rel_bonus_hits", 1)
+                    return dict(entry[1])
         except Exception:
             CONFIG.record_error("posture_cache")
             return unwrapped(*args, **kwargs)
@@ -129,20 +166,17 @@ def install():
         # 拆离原函数调用：原函数异常直接传播，绝不二次重跑
         res = unwrapped(*args, **kwargs)
         try:
+            global _SWEEP_COUNTER
             CONFIG.record_stat("posture_rel_bonus_misses", 1)
-            if isinstance(res, dict) and ckey is not None:
-                if len(_CACHE) >= _MAX_CACHE_ENTRIES:
-                    expired = [k for k, v in _CACHE.items() if (now - v[0]) > _TTL_SEC]
-                    for k in expired:
-                        _CACHE.pop(k, None)
+            if isinstance(res, dict) and ckey is not None and aff_guard is not None and aff_guard[0] != 2:
+                _SWEEP_COUNTER += 1
+                if len(_CACHE) >= _MAX_CACHE_ENTRIES or (_SWEEP_COUNTER & 31) == 0:
+                    _sweep_expired(now)
                     if len(_CACHE) >= _MAX_CACHE_ENTRIES:
                         _CACHE.clear()
-                _CACHE[ckey] = (
-                    now,
-                    dict(res),
-                    _make_identity_guard(affinity_data),
-                    _make_identity_guard(cur_posture),
-                )
+                posture_guard = _make_identity_guard(cur_posture)
+                if posture_guard[0] != 2:
+                    _CACHE[ckey] = (now, dict(res), aff_guard, posture_guard)
         except Exception:
             CONFIG.record_error("posture_cache")
         return res
@@ -155,7 +189,7 @@ def install():
     else:
         PostureScoring.build_relationship_bonuses = _cached_build_relationship_bonuses
 
-    # 切图自动清空，防止跨地段残留旧引用
+    # 切图与退出建筑模式自动清空，防止跨地段或家具改动后残留旧引用
     try:
         from zone import Zone
         orig_on_remove = getattr(Zone, "on_remove", None)
@@ -166,5 +200,14 @@ def install():
                 return orig_on_remove(self, *a, **kw)
             _wrapped_on_remove._simturbo_posture_clear = True
             Zone.on_remove = _wrapped_on_remove
+
+        orig_bb_exit = getattr(Zone, "on_build_buy_exit", None)
+        if orig_bb_exit is not None and not getattr(orig_bb_exit, "_simturbo_posture_clear", False):
+            @functools.wraps(orig_bb_exit)
+            def _wrapped_bb_exit(self, *a, **kw):
+                clear_posture_cache()
+                return orig_bb_exit(self, *a, **kw)
+            _wrapped_bb_exit._simturbo_posture_clear = True
+            Zone.on_build_buy_exit = _wrapped_bb_exit
     except Exception:
         pass

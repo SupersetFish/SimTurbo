@@ -93,8 +93,12 @@ public:
             count = elementCount;
             return true;
         }
+        constexpr auto maxPowerOfTwo { std::size_t { 1 } << (sizeof(std::size_t) * 8 - 1) };
+        constexpr auto maxElements { std::numeric_limits<std::size_t>::max() / sizeof(T) };
+        if (elementCount > maxPowerOfTwo || elementCount > maxElements)
+            return false;
         const auto newCap { std::bit_ceil(std::max<std::size_t>(elementCount, 64)) };
-        if (newCap > (std::numeric_limits<std::size_t>::max() / sizeof(T)))
+        if (newCap > maxElements)
             return false;
         const auto bytes { newCap * sizeof(T) };
         auto* raw { static_cast<std::add_pointer_t<T>>(_aligned_malloc(bytes, alignmentBytes)) };
@@ -243,6 +247,9 @@ struct BroadcasterBatchView
     const auto* objSimPtr { view.objIsSim.data() };
 
     std::uint64_t skipped {};
+    const auto rangeSize { endObj - startObj };
+    std::size_t simCount {};
+    auto countedSims { false };
 
     // 按广播源外层扫描以充分利用寄存器驻留 (bcX, bcZ, bcRadSq) 并对物体数组做 4 路 AVX2 连续读取
     for (std::size_t b {}; b < bcCount; ++b)
@@ -268,6 +275,19 @@ struct BroadcasterBatchView
             continue;
         }
 
+        // 跳过数 = 可参与配对的物体数 - 实际命中数。每片至多统计一次类型，
+        // 整组超距时不再对每个广播源重复访问四个物体的类别标记。
+        if (!bothAllowed && !countedSims)
+        {
+            simCount = static_cast<std::size_t>(std::count_if(objSimPtr + startObj, objSimPtr + endObj,
+                [](auto flag) { return flag != 0; }));
+            countedSims = true;
+        }
+        const auto eligible { bothAllowed ? rangeSize : (allowSims ? simCount : rangeSize - simCount) };
+        if (eligible == 0)
+            continue;
+        const auto hitStart { outHits.size() };
+
         const auto cx { view.bcX[b] };
         const auto cz { view.bcZ[b] };
         const auto rSq { view.bcRadSq[b] };
@@ -290,33 +310,11 @@ struct BroadcasterBatchView
             const auto vMask { _mm256_cmp_pd(vDistSq, vRSq, _CMP_NGT_UQ) };
             const auto hitBits { static_cast<unsigned int>(_mm256_movemask_pd(vMask)) };
 
-            if (hitBits == 0)
+            for (auto bits { hitBits }; bits != 0; bits &= bits - 1)
             {
-                if (bothAllowed)
-                {
-                    skipped += 4;
-                }
-                else
-                {
-                    for (std::size_t lane {}; lane < 4; ++lane)
-                    {
-                        const auto isSim { objSimPtr[i + lane] != 0 };
-                        if (isSim ? allowSims : allowObjs)
-                            ++skipped;
-                    }
-                }
-                continue;
-            }
-
-            for (std::size_t lane {}; lane < 4; ++lane)
-            {
-                const auto isSim { objSimPtr[i + lane] != 0 };
-                if (!bothAllowed && !(isSim ? allowSims : allowObjs))
-                    continue;
-                if ((hitBits & (1U << lane)) != 0)
-                    outHits.push_back({ static_cast<std::uint32_t>(i + lane), bcIdx });
-                else
-                    ++skipped;
+                const auto idx { i + static_cast<std::size_t>(std::countr_zero(bits)) };
+                if (bothAllowed || (objSimPtr[idx] != 0 ? allowSims : allowObjs))
+                    outHits.push_back({ static_cast<std::uint32_t>(idx), bcIdx });
             }
         }
 
@@ -330,12 +328,43 @@ struct BroadcasterBatchView
             const auto dz { objZPtr[i] - cz };
             if (!((dx * dx + dz * dz) > rSq))
                 outHits.push_back({ static_cast<std::uint32_t>(i), bcIdx });
-            else
-                ++skipped;
         }
+        skipped += eligible - (outHits.size() - hitStart);
     }
 
     return skipped;
+}
+
+/**
+ * @brief 恢复原版按物体、再按广播源的副作用顺序。分片内部按广播源扫描，
+ *        每个物体只属于一个分片，因此按物体稳定分组即可。
+ */
+inline auto GroupHitsByObject(std::vector<BroadcasterHitPair>& hits, std::size_t objectCount, std::size_t broadcasterCount) -> void
+{
+    if (std::is_sorted(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.objIndex < b.objIndex; }))
+        return;
+
+    // 全部命中时已知完整笛卡尔积，原位生成目标顺序，不再分配等长缓冲区。
+    const auto sourceCount { hits.size() / objectCount };
+    if (hits.size() % objectCount == 0 && sourceCount == broadcasterCount)
+    {
+        auto entry { hits.begin() };
+        for (std::size_t obj {}; obj < objectCount; ++obj)
+            for (std::size_t source {}; source < sourceCount; ++source)
+                *entry++ = { static_cast<std::uint32_t>(obj), static_cast<std::uint32_t>(source) };
+        return;
+    }
+
+    std::vector<std::size_t> endOffsets(objectCount);
+    for (const auto& hit : hits)
+        ++endOffsets[hit.objIndex];
+    for (std::size_t i { 1 }; i < objectCount; ++i)
+        endOffsets[i] += endOffsets[i - 1];
+
+    std::vector<BroadcasterHitPair> grouped(hits.size());
+    for (auto it { hits.rbegin() }; it != hits.rend(); ++it)
+        grouped[--endOffsets[it->objIndex]] = *it;
+    hits.swap(grouped);
 }
 
 /**
@@ -346,7 +375,7 @@ struct BroadcasterBatchView
  */
 [[nodiscard]] auto FilterBroadcasterBatch(
     const BroadcasterBatchView& view,
-    std::size_t parallelPairThreshold = 32768
+    std::size_t parallelPairThreshold = 1048576
 ) -> BroadcasterFilterResult
 {
     BroadcasterFilterResult result {};
@@ -360,7 +389,8 @@ struct BroadcasterBatchView
             ? std::numeric_limits<std::size_t>::max()
             : (objCount * bcCount)
     };
-    const auto hwThreads { std::max<unsigned int>(1U, std::thread::hardware_concurrency()) };
+    // 小地段直接在调用线程完成 AVX2 扫描，避免每帧为几十微秒的任务创建线程。
+    static const auto hwThreads { std::max<unsigned int>(1U, std::thread::hardware_concurrency()) };
     const auto workerCount {
         (totalPairs >= parallelPairThreshold && objCount >= 256 && hwThreads >= 2U)
             ? std::min<std::size_t>(4, hwThreads)
@@ -371,6 +401,7 @@ struct BroadcasterBatchView
     {
         result.hits.reserve(std::min<std::size_t>(totalPairs / 4 + 32, 8192));
         result.skippedPairs = FilterBroadcasterRangeAvx2(view, 0, objCount, result.hits);
+        GroupHitsByObject(result.hits, objCount, bcCount);
         return result;
     }
 
@@ -424,6 +455,7 @@ struct BroadcasterBatchView
     result.hits.reserve(totalHits);
     for (auto& chunk : localHits)
         result.hits.insert(result.hits.end(), chunk.begin(), chunk.end());
+    GroupHitsByObject(result.hits, objCount, bcCount);
 
     return result;
 }
@@ -476,6 +508,9 @@ struct TopKScratchBuffer
      */
     auto Prepare(std::size_t count) -> void
     {
+        constexpr auto maxSafeCount { std::size_t { 1 } << (sizeof(std::size_t) * 8 - 3) };
+        if (count > maxSafeCount)
+            throw std::bad_alloc {};
         if (!distSqBuf.EnsureCapacity(count))
             throw std::bad_alloc {};
         if (nextNode.size() < count)
@@ -483,11 +518,14 @@ struct TopKScratchBuffer
         touchedSlots.clear();
 
         const auto requiredTable { std::bit_ceil(std::max<std::size_t>(count * 2 + 4, 32)) };
-        if (slotHead.size() < requiredTable)
+        if (slotKeys.size() < requiredTable || slotHead.size() < requiredTable || slotCount.size() < requiredTable)
         {
-            slotKeys.assign(requiredTable, 0);
-            slotHead.assign(requiredTable, -1);
-            slotCount.assign(requiredTable, 0);
+            std::vector<std::uint64_t> nextKeys(requiredTable, 0);
+            std::vector<std::int32_t> nextHead(requiredTable, -1);
+            std::vector<std::uint32_t> nextCount(requiredTable, 0);
+            slotKeys.swap(nextKeys);
+            slotHead.swap(nextHead);
+            slotCount.swap(nextCount);
         }
     }
 };

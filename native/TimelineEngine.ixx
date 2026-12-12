@@ -99,7 +99,8 @@ public:
      */
     auto NotifyPlayerBurst(double durationMs = 1500.0) noexcept -> void
     {
-        const auto clamped { std::clamp(durationMs, 200.0, 4000.0) };
+        const auto safeDuration { std::isfinite(durationMs) ? durationMs : 1500.0 };
+        const auto clamped { std::clamp(safeDuration, 200.0, 4000.0) };
         if (isPaused_)
         {
             if (clamped > pendingBurstMs_)
@@ -132,15 +133,13 @@ public:
 
         const auto nowMs { MonotonicClock::NowMs() };
         if (isPaused_)
-        {
             isPaused_ = false;
-            if (pendingBurstMs_ > 0.0)
-            {
-                const auto targetUntil { nowMs + pendingBurstMs_ };
-                if (targetUntil > burstUntilMs_)
-                    burstUntilMs_ = targetUntil;
-                pendingBurstMs_ = 0.0;
-            }
+        if (pendingBurstMs_ > 0.0)
+        {
+            const auto targetUntil { nowMs + pendingBurstMs_ };
+            if (targetUntil > burstUntilMs_)
+                burstUntilMs_ = targetUntil;
+            pendingBurstMs_ = 0.0;
         }
         const auto inPlayerBurst { nowMs < burstUntilMs_ };
 
@@ -170,14 +169,15 @@ public:
         double budget { nominalMs };
         if (inPlayerBurst)
         {
-            // 玩家刚点击菜单发出指令：给足 42ms VIP 预算让指令立即可见、秒出队列
+            // 玩家刚点击菜单发出指令：VIP 预算随倍速单调非降，且上限高于当前倍速 maxMs（绝不压低 3x/4x）
             ++stats_.playerBurstTicks;
+            const auto vipCap { std::max(52.0, maxMs + 4.0) };
             budget = std::max(nominalMs + 14.0, 42.0);
             if (heapSize > 250)
-                budget = std::min(budget + 4.0, 48.0);
+                budget = std::min(budget + 4.0, vipCap);
             if (stats_.ewmaTickMs > 38.0)
                 budget = std::max(36.0, budget - (stats_.ewmaTickMs - 38.0) * 0.25);
-            budget = std::clamp(budget, 34.0, 52.0);
+            budget = std::clamp(budget, 34.0, vipCap);
         }
         else if (stats_.unfinishedStreak >= 6 && (stats_.unfinishedStreak % 6) == 0)
         {
@@ -217,7 +217,17 @@ public:
             isPaused_ = true;
             return;
         }
-        isPaused_ = false;
+        if (isPaused_)
+        {
+            isPaused_ = false;
+            if (pendingBurstMs_ > 0.0)
+            {
+                const auto targetUntil { MonotonicClock::NowMs() + pendingBurstMs_ };
+                if (targetUntil > burstUntilMs_)
+                    burstUntilMs_ = targetUntil;
+                pendingBurstMs_ = 0.0;
+            }
+        }
 
         const auto safeMs { (std::isfinite(elapsedMs) && elapsedMs >= 0.0) ? std::min(elapsedMs, 5000.0) : 0.0 };
         ++stats_.totalTicks;
@@ -274,7 +284,9 @@ enum class WatchdogVerdict : int
 };
 
 /**
- * @brief 将 UTF-8 字符串按多字节字符边界安全截断拷贝到定长缓冲（绝不切碎中文/日文等多字节码点）。
+ * @brief 按 RFC 3629 前向校验 UTF-8 码点并安全截断拷贝到定长缓冲。
+ * @details 完整校验首字节、续字节、overlong、UTF-16 surrogate 与超 U+10FFFF 边界，
+ *          遇到缓冲区边界或任意非法字节立即干净截停，确保输出 100% 合法 UTF-8。
  * @param src 源 UTF-8 视图。
  * @param dst 目标以 '\0' 结尾的字符缓冲。
  */
@@ -282,17 +294,62 @@ inline auto CopyUtf8Safe(std::string_view src, std::span<char> dst) noexcept -> 
 {
     if (dst.empty())
         return;
-    const auto maxBytes { dst.size() - 1 };
-    auto len { std::min(src.size(), maxBytes) };
-    if (len < src.size())
+    const auto limit { std::min(src.size(), dst.size() - 1) };
+    const auto isCont { [](unsigned char b) noexcept -> bool { return (b & 0xC0U) == 0x80U; } };
+
+    std::size_t pos {};
+    while (pos < limit)
     {
-        // 若截断边界落在 UTF-8 续字节 (10xxxxxx) 上，向前回退至当前字符首字节之前
-        while (len > 0 && (static_cast<unsigned char>(src[len]) & 0xC0U) == 0x80U)
-            --len;
+        const auto b0 { static_cast<unsigned char>(src[pos]) };
+        if (b0 <= 0x7FU)
+        {
+            ++pos;
+            continue;
+        }
+        if (b0 >= 0xC2U && b0 <= 0xDFU)
+        {
+            if (pos + 1 >= limit || !isCont(static_cast<unsigned char>(src[pos + 1])))
+                break;
+            pos += 2;
+            continue;
+        }
+        if (b0 >= 0xE0U && b0 <= 0xEFU)
+        {
+            if (pos + 2 >= limit)
+                break;
+            const auto b1 { static_cast<unsigned char>(src[pos + 1]) };
+            const auto b2 { static_cast<unsigned char>(src[pos + 2]) };
+            const auto validB1 {
+                (b0 == 0xE0U) ? (b1 >= 0xA0U && b1 <= 0xBFU)
+                    : ((b0 == 0xEDU) ? (b1 >= 0x80U && b1 <= 0x9FU) : isCont(b1))
+            };
+            if (!validB1 || !isCont(b2))
+                break;
+            pos += 3;
+            continue;
+        }
+        if (b0 >= 0xF0U && b0 <= 0xF4U)
+        {
+            if (pos + 3 >= limit)
+                break;
+            const auto b1 { static_cast<unsigned char>(src[pos + 1]) };
+            const auto b2 { static_cast<unsigned char>(src[pos + 2]) };
+            const auto b3 { static_cast<unsigned char>(src[pos + 3]) };
+            const auto validB1 {
+                (b0 == 0xF0U) ? (b1 >= 0x90U && b1 <= 0xBFU)
+                    : ((b0 == 0xF4U) ? (b1 >= 0x80U && b1 <= 0x8FU) : isCont(b1))
+            };
+            if (!validB1 || !isCont(b2) || !isCont(b3))
+                break;
+            pos += 4;
+            continue;
+        }
+        break;
     }
-    for (std::size_t i {}; i < len; ++i)
+
+    for (std::size_t i {}; i < pos; ++i)
         dst[i] = src[i];
-    dst[len] = '\0';
+    dst[pos] = '\0';
 }
 
 /**
@@ -365,20 +422,26 @@ public:
     ) noexcept -> WatchdogVerdict
     {
         ++evalTicks_;
-        const auto nowMs { MonotonicClock::NowMs() };
-        auto& slot { FindOrAllocSlot(timelineId, nowMs) };
-        slot.lastSeenWallMs = nowMs;
-
+        // 已完成或无到期存活队首时立刻归还已有槽位、绝不为短命子时间轴（get_sub_timeline）新占槽，
+        // 彻底杜绝短命子时间轴 LRU 挤占并致盲主 sim_timeline 活锁监控
         if (finished || headHandleId == 0)
         {
-            slot.lastHandleId = 0;
-            slot.lastSimNowTicks = simNowTicks;
-            slot.stuckTicks = 0;
-            slot.cumulativeStuckMs = 0.0;
+            for (auto& s : slots_)
+            {
+                if (s.active && s.timelineId == timelineId)
+                {
+                    s = {};
+                    break;
+                }
+            }
             outStuckTicks = 0;
             outStuckMs = 0.0;
             return WatchdogVerdict::Ok;
         }
+
+        const auto nowMs { MonotonicClock::NowMs() };
+        auto& slot { FindOrAllocSlot(timelineId, nowMs) };
+        slot.lastSeenWallMs = nowMs;
 
         // 单帧最高按 1000ms 计入累计卡顿耗时，杜绝 Alt-Tab/系统挂起单次尖刺直接跨过 2500ms 阈值误杀正常协程
         const auto safeMs { (std::isfinite(tickElapsedMs) && tickElapsedMs >= 0.0) ? std::min(tickElapsedMs, 1000.0) : 0.0 };
@@ -403,9 +466,7 @@ public:
         {
             ++interventionsTotal_;
             ++interventionsLivelock_;
-            slot.lastHandleId = 0;
-            slot.stuckTicks = 0;
-            slot.cumulativeStuckMs = 0.0;
+            slot = {};
             return WatchdogVerdict::InterveneLivelock;
         }
 
@@ -413,9 +474,7 @@ public:
         {
             ++interventionsTotal_;
             ++interventionsStallMs_;
-            slot.lastHandleId = 0;
-            slot.stuckTicks = 0;
-            slot.cumulativeStuckMs = 0.0;
+            slot = {};
             return WatchdogVerdict::InterveneStallMs;
         }
 
@@ -440,7 +499,7 @@ public:
         CopyUtf8Safe(modName, rec.modName);
         CopyUtf8Safe(detail, rec.detail);
         rec.stuckTicks = stuckTicks;
-        rec.stuckMs = stuckMs;
+        rec.stuckMs = (std::isfinite(stuckMs) && stuckMs >= 0.0) ? stuckMs : 0.0;
         rec.timestampMs = MonotonicClock::NowMs();
 
         ringHead_ = (ringHead_ + 1) % culpritRingCap;
@@ -454,7 +513,7 @@ public:
     [[nodiscard]] auto BuildDiagnosticsPy() const noexcept -> PyObjectPtr
     {
         const auto nowMs { MonotonicClock::NowMs() };
-        auto listRef { PyRef::Adopt(PyList_New(static_cast<PySsize>(ringCount_))) };
+        auto listRef { PyRef::Adopt(PyList_New(0)) };
         if (!listRef)
             return nullptr;
 
@@ -484,7 +543,8 @@ public:
             };
             if (!itemRef)
                 return nullptr;
-            PyList_SetItem(listRef.Get(), static_cast<PySsize>(i), itemRef.Release());
+            if (PyList_Append(listRef.Get(), itemRef.Get()) != 0)
+                return nullptr;
         }
 
         auto outRef {
