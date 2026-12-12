@@ -76,6 +76,10 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.diag` | Show recorded timeline interventions. |
 | `simprof.status` / `simprof.dump` | Show timing data or export a report with the optional profiler. |
 
+**Compare on your own save**
+
+With the optional profiler installed, use `simturbo.l1 off` and `simturbo.l1 on` on the same lot at the same speed. Run `simprof.dump` to compare the two phases.
+
 With SFU or Simulation Timeline Unclogger, SimTurbo tries to yield overlapping hooks. If a mod conflicts, test one at a time with a copy of your save.
 
 </details>
@@ -252,6 +256,15 @@ Remove-Item Env:SIMTURBO_NATIVE_PYD
 EA gave my Sims a whole afternoon to decide where to sit. Microsoft gave my Documents folder a place to live without asking. I wrote a tool for each.
 
 If your Sims finally sat down, [star SimTurbo](https://github.com/SupersetFish/SimTurbo). If you want your Windows folders back on your PC, take a look at [Fuck-OneDrive](https://github.com/SupersetFish/Fuck-OneDrive) and give it a star if it helps. Stars are free, even outside a kit sale.
+
+## Project credits
+
+**[SupersetFish](https://github.com/SupersetFish)** · Project lead, gameplay testing and release decisions
+
+**AI-assisted development**
+
+- **[Gemini 4 Neon](https://github.com/gemini-code-assist)** (Google Antigravity) · Initial C++23 and AVX2 implementation, profiler and regression testing
+- **[GPT-6.3 Astra](https://github.com/codex)** (OpenAI Codex) · Independent review, performance tuning, compatibility checks, update notifications and release verification
 
 ## Disclaimer & License
 

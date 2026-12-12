@@ -76,6 +76,10 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.diag` | 查看时间轴卡顿干预记录。 |
 | `simprof.status` / `simprof.dump` | 查看耗时或导出报告，需要性能分析器。 |
 
+**用自己的存档对比**
+
+安装可选性能分析器后，在同一地段、相同游戏速度下分别使用 `simturbo.l1 off` 和 `simturbo.l1 on`，再用 `simprof.dump` 导出两个阶段的记录。
+
 遇到 SFU 或 Simulation Timeline Unclogger，SimTurbo 会尝试让出重叠的调度功能。怀疑有冲突时，用存档副本逐个启用模组排查。
 
 </details>
@@ -252,6 +256,15 @@ Remove-Item Env:SIMTURBO_NATIVE_PYD
 EA 让我的小人花一下午决定坐哪儿。微软倒是很果断，没问我就替「文档」选好了住处。于是我各写了个工具。
 
 如果小人终于坐下了，欢迎给 [SimTurbo](https://github.com/SupersetFish/SimTurbo) 点颗星。想把 Windows 用户文件夹搬回本机，也可以看看 [Fuck-OneDrive](https://github.com/SupersetFish/Fuck-OneDrive)，帮上忙的话也请给它点颗星。点星免费，不用等套件打折。
+
+## 开发与贡献
+
+**[SupersetFish](https://github.com/SupersetFish)** · 项目负责人，负责实机测试和版本发布决策
+
+**AI 辅助开发**
+
+- **[Gemini 4 Neon](https://github.com/gemini-code-assist)** (Google Antigravity) · 初版 C++23 与 AVX2 加速引擎、性能分析器及回归测试
+- **[GPT-6.3 Astra](https://github.com/codex)** (OpenAI Codex) · 独立审计、性能优化、兼容性检查、更新提醒和发布验证
 
 ## 免责声明与开源许可
 

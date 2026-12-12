@@ -76,6 +76,10 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.diag` | 시간축 개입 기록을 확인합니다. |
 | `simprof.status` / `simprof.dump` | 선택형 프로파일러로 시간을 확인하거나 보고서를 저장합니다. |
 
+**내 저장 파일에서 비교하기**
+
+선택형 프로파일러를 설치한 다음 같은 부지와 게임 속도에서 `simturbo.l1 off`와 `simturbo.l1 on`을 번갈아 사용하세요. `simprof.dump`로 두 구간의 기록을 저장할 수 있습니다.
+
 SFU 또는 Simulation Timeline Unclogger를 감지하면 중복 기능을 양보합니다. 충돌이 의심되면 저장 파일 복사본에서 한 번에 하나씩 테스트하세요.
 
 </details>
@@ -224,6 +228,15 @@ Remove-Item Env:SIMTURBO_NATIVE_PYD
 EA 덕분에 우리 심은 어디에 앉을지 정하는 데 오후를 다 씁니다. 반면 Microsoft는 제게 묻지도 않고 문서 폴더가 이사 갈 곳을 정해 주더군요. 그래서 각각 도구를 하나씩 만들었습니다.
 
 심이 드디어 앉았다면 [SimTurbo](https://github.com/SupersetFish/SimTurbo)에 별을 눌러 주세요. Windows 사용자 폴더를 PC로 되돌리고 싶다면 [Fuck-OneDrive](https://github.com/SupersetFish/Fuck-OneDrive)도 살펴보세요. 도움이 됐다면 그쪽에도 별 하나 부탁드려요. 별은 키트 할인 기간이 아니어도 무료입니다.
+
+## 개발 및 기여
+
+**[SupersetFish](https://github.com/SupersetFish)** · 프로젝트 기획, 게임 플레이 테스트 및 릴리스 결정
+
+**개발을 지원한 AI**
+
+- **[Gemini 4 Neon](https://github.com/gemini-code-assist)** (Google Antigravity) · C++23 및 AVX2 기반 초기 구현, 프로파일러와 회귀 테스트
+- **[GPT-6.3 Astra](https://github.com/codex)** (OpenAI Codex) · 독립 코드 검토, 성능 개선, 호환성 검사, 업데이트 알림 및 릴리스 검증
 
 ## 라이선스 및 면책 조항
 

@@ -76,6 +76,10 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.diag` | 查看時間軸停頓介入紀錄。 |
 | `simprof.status` / `simprof.dump` | 查看耗時或匯出報告，需要效能分析工具。 |
 
+**用自己的存檔比較**
+
+安裝選用的效能分析工具，在同一地段以相同遊戲速度分別使用 `simturbo.l1 off` 和 `simturbo.l1 on`，再用 `simprof.dump` 匯出兩階段的紀錄。
+
 與 SFU 或 Simulation Timeline Unclogger 共存時，SimTurbo 會嘗試讓出重疊的排程功能。若有衝突，請用存檔副本逐一測試。
 
 </details>
@@ -224,6 +228,15 @@ Remove-Item Env:SIMTURBO_NATIVE_PYD
 EA 讓我的模擬市民花了一下午決定坐哪裡。微軟倒是很果斷，沒問我就替「文件」挑好了住處。於是我各寫了一個工具。
 
 如果市民終於坐下了，歡迎給 [SimTurbo](https://github.com/SupersetFish/SimTurbo) 一顆星。想把 Windows 使用者資料夾搬回本機，也可以看看 [Fuck-OneDrive](https://github.com/SupersetFish/Fuck-OneDrive)，有幫助的話也請給它一顆星。點星免費，不用等套件打折。
+
+## 開發與貢獻
+
+**[SupersetFish](https://github.com/SupersetFish)** · 專案負責人，負責實機測試與版本發布決策
+
+**AI 輔助開發**
+
+- **[Gemini 4 Neon](https://github.com/gemini-code-assist)** (Google Antigravity) · 初版 C++23 與 AVX2 加速引擎、效能分析工具及迴歸測試
+- **[GPT-6.3 Astra](https://github.com/codex)** (OpenAI Codex) · 獨立審查、效能最佳化、相容性檢查、更新通知與發布驗證
 
 ## 授權與免責聲明
 

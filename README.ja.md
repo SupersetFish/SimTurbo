@@ -76,6 +76,10 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.diag` | タイムラインへの介入記録を表示します。 |
 | `simprof.status` / `simprof.dump` | 計測結果の表示と書き出しには計測用 Mod が必要です。 |
 
+**自分のセーブで比較する**
+
+計測用 Mod を導入し、同じ区画とゲーム速度で `simturbo.l1 off` と `simturbo.l1 on` を切り替えます。`simprof.dump` で両方の記録を書き出せます。
+
 SFU や Simulation Timeline Unclogger の検出時は重複する処理を譲ります。競合が疑われる場合はセーブのコピーで個別に確認してください。
 
 </details>
@@ -224,6 +228,15 @@ Remove-Item Env:SIMTURBO_NATIVE_PYD
 EA のシムは座る場所を決めるのに午後を丸ごと使います。一方、Microsoft は私に聞く間もなく「ドキュメント」の引っ越し先を決めてくれました。それぞれにツールを作りました。
 
 シムがやっと座れたら [SimTurbo](https://github.com/SupersetFish/SimTurbo) にスターをぜひ。Windows のユーザーフォルダーを PC に戻したい方は [Fuck-OneDrive](https://github.com/SupersetFish/Fuck-OneDrive) もどうぞ。役に立ったら、こちらにもスターをお願いします。スターはセールを待たずに無料です。
+
+## 開発とクレジット
+
+**[SupersetFish](https://github.com/SupersetFish)** · プロジェクトの企画、実機テスト、リリース判断
+
+**開発を支援した AI**
+
+- **[Gemini 4 Neon](https://github.com/gemini-code-assist)** (Google Antigravity) · C++23 と AVX2 による初期実装、プロファイラー、回帰テスト
+- **[GPT-6.3 Astra](https://github.com/codex)** (OpenAI Codex) · 独立したコードレビュー、性能改善、互換性チェック、更新通知、リリース検証
 
 ## ライセンスと免責事項
 
