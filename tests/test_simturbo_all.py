@@ -3819,7 +3819,8 @@ def test_21_round2_audit_regressions():
             tp_addr = id(type(obj))
             tp_clear_ptr = _ctypes.c_void_p.from_address(tp_addr + 192).value
             assert_true(tp_clear_ptr not in (None, 0), "Type {} must define non-null tp_clear slot".format(type(obj).__name__))
-            fn = _ctypes.CFUNCTYPE(_ctypes.c_int, _ctypes.py_object)(tp_clear_ptr)
+            # tp_clear releases Python references and must execute with the GIL held.
+            fn = _ctypes.PYFUNCTYPE(_ctypes.c_int, _ctypes.py_object)(tp_clear_ptr)
             assert_eq(fn(obj), 0, "tp_clear({}) must return 0".format(type(obj).__name__))
 
         fc21 = nat.make_fast_cached(lambda x: x, mc21, 4)

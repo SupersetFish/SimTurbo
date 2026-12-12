@@ -130,7 +130,11 @@ def run(directory):
     step()
     dialogs.pop().respond(1)
     assert opened == [updates.RELEASES] and calls == [1]
+    # Capture localized output before the first command, including on ASCII-only CI consoles.
+    output = []
+    sys.modules["sims4"].commands.CheatOutput = lambda conn: output.append
     commands["simturbo.updates"]("off")
+    assert any("已关闭" in text for text in output)
     assert updates.Checker(folder, simturbo_l1.__version__).enabled is False
     assert "simturbo_updates.transport" not in sys.modules
     import simturbo_profiler.commands as prof
@@ -142,9 +146,7 @@ def run(directory):
             assert len(row) == 5 and all(fields(x) == fields(row[0]) for x in row), key
 
     # Exercise commands with in-memory output and without changing any real player state.
-    output = []
     CONFIG.stats["reservation_empty_fastpaths"] = 2500
-    sys.modules["sims4"].commands.CheatOutput = lambda conn: output.append
     prof.write_report_file = lambda *a, **kw: ("latest.txt", "saved.txt")
     prof.start_cprofile = lambda seconds: (True, "")
     core.cache_accel.apply_state = lambda: None
