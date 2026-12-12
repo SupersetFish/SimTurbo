@@ -5,6 +5,7 @@
 **面向《模拟人生 4》（*The Sims 4*）的 C++23 + AVX2 原生模拟运行时加速器**
 
 [![Release](https://img.shields.io/github/v/release/SupersetFish/SimTurbo?style=flat-square&color=2563eb)](https://github.com/SupersetFish/SimTurbo/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/SupersetFish/SimTurbo/ci-release.yml?style=flat-square&label=CI%20%26%20Attestation)](https://github.com/SupersetFish/SimTurbo/actions/workflows/ci-release.yml)
 [![C++23](https://img.shields.io/badge/C%2B%2B23-Named%20Modules%20%2B%20AVX2-00599C?style=flat-square&logo=cplusplus&logoColor=white)](#架构与原生模块)
 [![Target](https://img.shields.io/badge/The%20Sims%204-v1.130%20%7C%20CPython%203.7%20x64-16a34a?style=flat-square)](#安装与使用)
 [![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
@@ -22,6 +23,7 @@
 与仅调节时间片参数或基于超时强制清除元素的传统脚本修复不同，SimTurbo 直接针对模拟卡顿的计算根源进行底层治理：降低大型地段的算法复杂度、消除每分钟数百万次 Python 解释器栈帧与临时对象分配，并提供基于硬件单调时钟的闭环自适应节拍器与支持肇事模组溯源的确定性死锁卫士。
 
 - **零二进制修改**：不触碰 `Game/Bin` 下的任何官方可执行文件或动态库。
+- **云端公开构建与防篡改签名**：Release 二进制由 GitHub Actions 官方服务器直接从公开源码自动编译并通过 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) 密码学签名（可使用 `gh attestation verify SimTurbo_v1.0.0.zip --repo SupersetFish/SimTurbo` 验真）。
 - **严格语义等价**：通过 75 项 EA `v1.130` 真实字节码契约校验与 18 组功能/零引用泄漏测试，不删减任何游戏机制。
 - **全语言版本兼容**：完全工作于引擎内部符号层，不含任何 STBL 文本覆盖，原生兼容《模拟人生 4》全部 18 种官方语言版本；控制台反馈自动适配简体中文、繁體中文、English、日本語与한국어。
 - **运行时无损热切换**：随时可通过 `simturbo.l1 off` / `simturbo.l1 on` 在原生加速与 EA 原版实现间无损切换，便于同场景实测对比。

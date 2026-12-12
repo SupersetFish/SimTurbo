@@ -1,0 +1,143 @@
+name: Build, Test & Signed Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing or new release tag to update with cloud-built signed assets (e.g. v1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows-x64:
+    name: MSVC C++23 AVX2 + Python 3.7.9 Verification
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.7.9 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.7.9"
+          architecture: "x64"
+
+      - name: Determine release version tag
+        id: ver
+        run: |
+          $tag = ""
+          $publish = "false"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.release_tag }}") {
+            $tag = "${{ inputs.release_tag }}"
+            $publish = "true"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $publish = "true"
+          } else {
+            $tag = "ci-${{ github.sha }}".Substring(0, 10)
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "publish=$publish" >> $env:GITHUB_OUTPUT
+          Write-Output "Resolved tag=$tag publish=$publish"
+
+      - name: Build Sims 4 native extension (python37_x64.dll ABI, /W4 /WX)
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build_native.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify PE imports & exports of simturbo_native_x64.pyd
+        run: |
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = & $VsWhere -latest -products * -property installationPath
+          $VcVars = Join-Path $VsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $CheckCmd = @"
+          @echo off
+          call "$VcVars" >nul
+          dumpbin /IMPORTS dist\simturbo_native_x64.pyd | findstr /I "python37_x64.dll"
+          if errorlevel 1 exit /b 1
+          dumpbin /EXPORTS dist\simturbo_native_x64.pyd | findstr /I "PyInit_simturbo_native_x64"
+          if errorlevel 1 exit /b 1
+          "@
+          $TmpBat = Join-Path $env:RUNNER_TEMP 'verify_pe.cmd'
+          [IO.File]::WriteAllText($TmpBat, $CheckCmd, [Text.ASCIIEncoding]::new())
+          & cmd.exe /c "`"$TmpBat`""
+          if ($LASTEXITCODE -ne 0) { throw "PE ABI verification failed!" }
+          Write-Output "[PE VERIFIED] Imports python37_x64.dll and exports PyInit_simturbo_native_x64."
+
+      - name: Build CI test binary (python37.dll) & run full 18-suite + 19-benchmark verification
+        env:
+          SIMTURBO_NATIVE_PYD: ${{ github.workspace }}\native\build\ci_test_simturbo_native_x64.pyd
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build_native.ps1 -PythonDllName 'python37.dll' -OutPydPath $env:SIMTURBO_NATIVE_PYD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .\tests\test_simturbo_all.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Path $env:SIMTURBO_NATIVE_PYD -Force -ErrorAction SilentlyContinue
+
+      - name: Package .ts4script archives & release ZIP
+        run: |
+          python .\tools\build.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Tag = "${{ steps.ver.outputs.tag }}"
+          $StageDir = Join-Path $env:RUNNER_TEMP 'SimTurboStage\SimTurbo'
+          if (Test-Path (Split-Path $StageDir -Parent)) { Remove-Item (Split-Path $StageDir -Parent) -Recurse -Force }
+          New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+          foreach ($f in @('simturbo_native_x64.pyd', 'SimTurbo_L1.ts4script', 'SimTurbo_Profiler.ts4script', 'SimTurbo_L1.cfg')) {
+            Copy-Item -Path (Join-Path 'dist' $f) -Destination (Join-Path $StageDir $f) -Force
+          }
+          $ZipName = "SimTurbo_$Tag.zip"
+          $ZipPath = Join-Path 'dist' $ZipName
+          if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+          Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
+          $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
+          $ShaFile = "$ZipPath.sha256"
+          [IO.File]::WriteAllText($ShaFile, "$Hash  $ZipName`n", [Text.ASCIIEncoding]::new())
+          Write-Output "[PACKAGED] $ZipPath ($((Get-Item $ZipPath).Length) bytes) | SHA256=$Hash"
+
+      - name: Generate GitHub Build Provenance Attestation
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/simturbo_native_x64.pyd
+            dist/SimTurbo_${{ steps.ver.outputs.tag }}.zip
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimTurbo-${{ steps.ver.outputs.tag }}
+          path: |
+            dist/SimTurbo_${{ steps.ver.outputs.tag }}.zip
+            dist/SimTurbo_${{ steps.ver.outputs.tag }}.zip.sha256
+          retention-days: 30
+
+      - name: Publish signed cloud-built assets to GitHub Release
+        if: steps.ver.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $Tag = "${{ steps.ver.outputs.tag }}"
+          $ZipPath = "dist\SimTurbo_$Tag.zip"
+          $ShaPath = "dist\SimTurbo_$Tag.zip.sha256"
+          $exists = $true
+          gh release view $Tag --repo ${{ github.repository }} 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload $Tag $ZipPath $ShaPath --repo ${{ github.repository }} --clobber
+          } else {
+            gh release create $Tag $ZipPath $ShaPath --repo ${{ github.repository }} --title "SimTurbo $Tag" --generate-notes --latest
+          }

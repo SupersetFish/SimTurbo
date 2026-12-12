@@ -5,6 +5,7 @@
 **面向《模擬市民 4》（*The Sims 4*）的 C++23 + AVX2 原生模擬執行期加速器**
 
 [![Release](https://img.shields.io/github/v/release/SupersetFish/SimTurbo?style=flat-square&color=2563eb)](https://github.com/SupersetFish/SimTurbo/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/SupersetFish/SimTurbo/ci-release.yml?style=flat-square&label=CI%20%26%20Attestation)](https://github.com/SupersetFish/SimTurbo/actions/workflows/ci-release.yml)
 [![C++23](https://img.shields.io/badge/C%2B%2B23-Named%20Modules%20%2B%20AVX2-00599C?style=flat-square&logo=cplusplus&logoColor=white)](#架構與原生模組)
 [![Target](https://img.shields.io/badge/The%20Sims%204-v1.130%20%7C%20CPython%203.7%20x64-16a34a?style=flat-square)](#安裝與使用)
 [![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
@@ -22,6 +23,7 @@
 相較於僅調整排程時間片或依逾時強制移除元素的傳統腳本修復，SimTurbo 直接針對模擬延遲的計算根源進行底層最佳化：降低大型地段的演算法複雜度、消除每分鐘數百萬次 Python 直譯器堆疊幀與暫時物件配置，並整合硬體單調時鐘閉環自適應節拍器與支援肇事模組溯源的確定性死鎖衛士。
 
 - **零二進位檔案修改**：不更動 `Game/Bin` 目錄下任何官方執行檔或動態連結庫。
+- **雲端公開建置與防竄改簽章**：Release 二進位檔由 GitHub Actions 官方環境直接自公開原始碼自動編譯，並附帶 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) 密碼學證明。
 - **嚴格語意等價**：通過 75 項 EA `v1.130` 位元組碼契約驗證與 18 組等價性／零參考計數洩漏測試，不縮減任何遊戲機制。
 - **全語言版本相容**：僅運作於引擎內部符號層（無 STBL 字串覆蓋），原生支援《模擬市民 4》全部 18 種官方語言版本；遊戲內主控台輸出自動適配繁體中文、简体中文、English、日本語與한국어。
 - **執行期無損熱切換**：隨時可透過 `simturbo.l1 off` / `simturbo.l1 on` 在原生加速與 EA 原版實作間無損切換比對。

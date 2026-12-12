@@ -17,6 +17,10 @@ PYD_FILENAME = "simturbo_native_x64.pyd"
 
 def _candidate_pyd_paths():
     paths = []
+    # 0. 可选环境变量覆盖（用于无游戏本体的 CI 自动化验证）
+    env_pyd = os.environ.get("SIMTURBO_NATIVE_PYD")
+    if env_pyd:
+        paths.append(os.path.abspath(env_pyd))
     # 1. 与 SimTurbo_L1.ts4script 同目录（典型：Mods/41_SimTurbo/simturbo_native_x64.pyd）
     try:
         archive = getattr(__loader__, "archive", None)

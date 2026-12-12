@@ -5,6 +5,7 @@
 ***The Sims 4* 向けネイティブ C++23 + AVX2 シミュレーションランタイムアクセラレータ**
 
 [![Release](https://img.shields.io/github/v/release/SupersetFish/SimTurbo?style=flat-square&color=2563eb)](https://github.com/SupersetFish/SimTurbo/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/SupersetFish/SimTurbo/ci-release.yml?style=flat-square&label=CI%20%26%20Attestation)](https://github.com/SupersetFish/SimTurbo/actions/workflows/ci-release.yml)
 [![C++23](https://img.shields.io/badge/C%2B%2B23-Named%20Modules%20%2B%20AVX2-00599C?style=flat-square&logo=cplusplus&logoColor=white)](#アーキテクチャとネイティブモジュール)
 [![Target](https://img.shields.io/badge/The%20Sims%204-v1.130%20%7C%20CPython%203.7%20x64-16a34a?style=flat-square)](#インストールと使用方法)
 [![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
@@ -22,6 +23,7 @@
 タイムスライス値の調整やタイムアウト強制破棄のみを行う従来のスクリプト Mod とは異なり、SimTurbo は大規模区画における計算量そのものを削減し、1 分間に数百万回発生する Python インタプリタフレームおよび一時オブジェクト割り当てを排除します。さらに、ハードウェア単調クロックに基づく閉ループ適応ペーシング制御と、原因 Mod を特定できる決定論的ライブロック監視機能（`simturbo.diag`）を統合しています。
 
 - **ゲーム本体のバイナリ改変なし**：`Game/Bin` 配下の公式ファイルには一切手を加えません。
+- **再現可能なクラウドビルドと署名証明**：Release バイナリは GitHub Actions 上で公開ソースから自動ビルドされ、[Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) により暗号署名されます。
 - **厳密なセマンティクス等価性**：75 件の EA `v1.130` バイトコード契約検査と 18 組の等価性・参照カウントリーク検証を通過しており、ゲームプレイ仕様の削減はありません。
 - **全 18 言語版に完全対応**：エンジン内部シンボルのみを扱うため STBL 文字列の上書きがなく、すべての公式言語版 *The Sims 4* で動作します。チートコンソール出力は `en` / `zh-CN` / `zh-TW` / `ja` / `ko` を自動判別します。
 - **実行時の無損失ホット切替**：ゲーム内で `simturbo.l1 off` / `simturbo.l1 on` を実行することで、標準実装とのリアルタイム A/B 比較が可能です。

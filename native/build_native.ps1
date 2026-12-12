@@ -1,8 +1,12 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  自动从 Sims 4 python37_x64.dll 生成导入库，并使用 MSVC C++23 + AVX2 编译 simturbo_native_x64.pyd。
+  自动生成 CPython 3.7 导入库，并使用 MSVC C++23 + AVX2 编译 simturbo_native_x64.pyd。
 #>
+param(
+    [string]$PythonDllName = 'python37_x64.dll',
+    [string]$OutPydPath = ''
+)
 $ErrorActionPreference = 'Stop'
 
 $NativeDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -21,11 +25,12 @@ foreach ($f in @('CPythonAbi.ixx', 'SpatialKernel.ixx', 'FastCache.ixx', 'LotSpa
     [IO.File]::WriteAllText($fp, $txt, [Text.UTF8Encoding]::new($false))
 }
 
-# 2. 生成 python37_x64.def（仅导出本扩展引用的 CPython 3.7 标准符号）
-$DefPath = Join-Path $BuildDir 'python37_x64.def'
-$LibPath = Join-Path $BuildDir 'python37_x64.lib'
+# 2. 生成 CPython 3.7 .def（仅导出本扩展引用的 CPython 3.7 标准符号）
+$DefStem = [IO.Path]::GetFileNameWithoutExtension($PythonDllName)
+$DefPath = Join-Path $BuildDir "$DefStem.def"
+$LibPath = Join-Path $BuildDir "$DefStem.lib"
 $DefContent = @"
-LIBRARY python37_x64.dll
+LIBRARY $PythonDllName
 EXPORTS
     _Py_NoneStruct DATA
     _Py_TrueStruct DATA
@@ -117,7 +122,9 @@ if (-not $VsPath) { throw "Visual Studio installation not found." }
 $VcVars = Join-Path $VsPath 'VC\Auxiliary\Build\vcvars64.bat'
 if (-not (Test-Path $VcVars)) { throw "vcvars64.bat not found at $VcVars" }
 
-$OutPyd = Join-Path $DistDir 'simturbo_native_x64.pyd'
+$OutPyd = if ($OutPydPath) { $OutPydPath } else { Join-Path $DistDir 'simturbo_native_x64.pyd' }
+$OutPydDir = Split-Path -Parent $OutPyd
+if ($OutPydDir) { New-Item -ItemType Directory -Path $OutPydDir -Force | Out-Null }
 $CmdBat = Join-Path $BuildDir 'compile.cmd'
 $BatBody = @"
 @echo off

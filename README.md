@@ -5,6 +5,7 @@
 **Native C++23 + AVX2 Simulation Runtime Accelerator for *The Sims 4***
 
 [![Release](https://img.shields.io/github/v/release/SupersetFish/SimTurbo?style=flat-square&color=2563eb)](https://github.com/SupersetFish/SimTurbo/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/SupersetFish/SimTurbo/ci-release.yml?style=flat-square&label=CI%20%26%20Attestation)](https://github.com/SupersetFish/SimTurbo/actions/workflows/ci-release.yml)
 [![C++23](https://img.shields.io/badge/C%2B%2B23-Named%20Modules%20%2B%20AVX2-00599C?style=flat-square&logo=cplusplus&logoColor=white)](#architecture--native-modules)
 [![Target](https://img.shields.io/badge/The%20Sims%204-v1.130%20%7C%20CPython%203.7%20x64-16a34a?style=flat-square)](#installation)
 [![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
@@ -22,6 +23,7 @@
 Unlike traditional script mods that only adjust scheduling slices or forcibly discard delayed timeline elements, SimTurbo targets the root computational cost directly: reducing algorithmic complexity on dense lots, eliminating millions of Python interpreter frames and temporary allocations per minute, and introducing a hardware-clock closed-loop pacing controller alongside a deterministic livelock watchdog with culprit attribution.
 
 - **Zero binary modification**: Never patches `Game/Bin` executables or DLLs.
+- **Reproducible cloud builds & attestation**: Release binaries are compiled directly on GitHub Actions (`windows-latest`, MSVC `/W4 /WX`) and cryptographically signed with [GitHub Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) (`gh attestation verify SimTurbo_v1.0.0.zip --repo SupersetFish/SimTurbo`).
 - **Semantics-preserving**: Verified against 75 EA `v1.130` bytecode contracts and 18 equivalence/refcount-leak test suites; no gameplay systems are stripped or simplified.
 - **Language-agnostic**: Operates purely on internal engine symbols (zero STBL overrides), compatible with all 18 official *The Sims 4* language editions. In-game console feedback automatically localizes for `en`, `zh-CN`, `zh-TW`, `ja`, and `ko`.
 - **Reversible at runtime**: Toggle cleanly between native acceleration and stock EA implementations live via `simturbo.l1 off` / `simturbo.l1 on`.

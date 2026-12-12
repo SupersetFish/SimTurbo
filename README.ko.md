@@ -5,6 +5,7 @@
 ***The Sims 4*용 네이티브 C++23 + AVX2 시뮬레이션 런타임 가속기**
 
 [![Release](https://img.shields.io/github/v/release/SupersetFish/SimTurbo?style=flat-square&color=2563eb)](https://github.com/SupersetFish/SimTurbo/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/SupersetFish/SimTurbo/ci-release.yml?style=flat-square&label=CI%20%26%20Attestation)](https://github.com/SupersetFish/SimTurbo/actions/workflows/ci-release.yml)
 [![C++23](https://img.shields.io/badge/C%2B%2B23-Named%20Modules%20%2B%20AVX2-00599C?style=flat-square&logo=cplusplus&logoColor=white)](#아키텍처-및-네이티브-모듈)
 [![Target](https://img.shields.io/badge/The%20Sims%204-v1.130%20%7C%20CPython%203.7%20x64-16a34a?style=flat-square)](#설치-및-사용법)
 [![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
@@ -22,6 +23,7 @@
 타임슬라이스 수치만 조정하거나 타임아웃으로 요소를 강제 제거하는 기존 스크립트 모드와 달리, SimTurbo는 대형 부지의 알고리즘 복잡도를 직접 낮추고 분당 수백만 회 발생하는 Python 인터프리터 스택 프레임 및 임시 객체 할당을 제거합니다. 또한 하드웨어 단조 클록 기반 폐루프 적응형 페이싱 제어기와 문제 모드를 추적하는 결정론적 라이브락 감시기(`simturbo.diag`)를 통합 제공합니다.
 
 - **게임 바이너리 무수정**: `Game/Bin` 내 공식 실행 파일이나 DLL을 일절 수정하지 않습니다.
+- **재현 가능한 클라우드 빌드 및 증명 서명**: Release 바이너리는 GitHub Actions에서 공개 소스로부터 자동 빌드되며 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations)으로 암호화 서명됩니다.
 - **엄격한 의미적 동등성**: 75개 EA `v1.130` 바이트코드 계약 검증과 18개 동등성/참조 카운트 누수 테스트를 통과했으며 게임플레이 기능을 축소하지 않습니다.
 - **모든 공식 언어 호환**: 엔진 내부 심볼 계층에서만 동작(STBL 문자열 덮어쓰기 없음)하여 *The Sims 4*의 18개 공식 언어 버전 모두와 호환됩니다. 콘솔 응답은 `en`, `zh-CN`, `zh-TW`, `ja`, `ko`를 자동 감지합니다.
 - **실시간 무손실 전환**: `simturbo.l1 off` / `simturbo.l1 on`으로 게임 도중 순정 구현과 즉시 비교할 수 있습니다.
