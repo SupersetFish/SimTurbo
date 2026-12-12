@@ -1,0 +1,26 @@
+# Build & packaging outputs
+native/build/
+dist/
+_build_tmp/
+_release_stage/
+
+# Compiled binaries & Python bytecode
+*.pyd
+*.dll
+*.lib
+*.exp
+*.obj
+*.ifc
+*.pdb
+*.pyc
+*.pyo
+*.ts4script
+__pycache__/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+*.user
+*.suo

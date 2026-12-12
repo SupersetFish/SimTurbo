@@ -1,0 +1,757 @@
+module;
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <utility>
+
+export module BBXY.SimTurbo.CPythonAbi;
+
+export namespace BBXY::SimTurbo
+{
+/**
+ * @brief CPython 3.7.0 x64 Release 平台有符号尺寸类型。
+ */
+using PySsize = std::intptr_t;
+
+/**
+ * @brief CPython 3.7.0 x64 哈希值类型。
+ */
+using PyHash = std::intptr_t;
+
+struct PyObject;
+struct PyVarObject;
+struct PyTypeObject;
+struct PyThreadState;
+
+/**
+ * @brief 明确表达非拥有语义的裸指针别名模板。
+ * @tparam T 指向的对象类型。
+ */
+template <typename T>
+using RawPtr = std::add_pointer_t<T>;
+
+/**
+ * @brief 指向 CPython 对象的非拥有指针。
+ */
+using PyObjectPtr = RawPtr<PyObject>;
+
+/**
+ * @brief 指向 CPython 类型对象的非拥有指针。
+ */
+using PyTypePtr = RawPtr<PyTypeObject>;
+
+/**
+ * @brief 指向 CPython 线程状态的非拥有指针。
+ */
+using PyThreadStatePtr = RawPtr<PyThreadState>;
+
+/**
+ * @brief CPython C 函数签名（METH_VARARGS / METH_NOARGS）。
+ */
+using PyCFunction = auto(PyObjectPtr, PyObjectPtr) -> PyObjectPtr;
+
+/**
+ * @brief CPython C 函数指针类型。
+ */
+using PyCFunctionPtr = RawPtr<PyCFunction>;
+
+/**
+ * @brief CPython 析构回调类型。
+ */
+using DestructorFunc = auto(PyObjectPtr) -> void;
+
+/**
+ * @brief CPython 可调用对象 tp_call 回调类型。
+ */
+using TernaryFunc = auto(PyObjectPtr, PyObjectPtr, PyObjectPtr) -> PyObjectPtr;
+
+/**
+ * @brief CPython 描述符 tp_descr_get 回调类型。
+ */
+using DescrGetFunc = auto(PyObjectPtr, PyObjectPtr, PyObjectPtr) -> PyObjectPtr;
+
+/**
+ * @brief CPython 描述符 tp_descr_set 回调类型。
+ */
+using DescrSetFunc = auto(PyObjectPtr, PyObjectPtr, PyObjectPtr) -> int;
+
+/**
+ * @brief CPython 单参对象回调类型（tp_iter / tp_iternext）。
+ */
+using UnaryFunc = auto(PyObjectPtr) -> PyObjectPtr;
+
+/**
+ * @brief CPython 属性 Getter 回调类型。
+ */
+using GetterFunc = auto(PyObjectPtr, RawPtr<void>) -> PyObjectPtr;
+
+/**
+ * @brief CPython 属性 Setter 回调类型。
+ */
+using SetterFunc = auto(PyObjectPtr, PyObjectPtr, RawPtr<void>) -> int;
+
+/**
+ * @brief CPython 3.7.0 x64 Release 标准对象头（16 字节）。
+ */
+struct PyObject
+{
+    /** @brief 引用计数。 */
+    PySsize obRefcnt;
+    /** @brief 所属类型对象指针。 */
+    PyTypePtr obType;
+};
+
+static_assert(sizeof(PyObject) == 16, "CPython 3.7 x64 Release PyObject must be 16 bytes.");
+
+/**
+ * @brief CPython 3.7.0 x64 Release 浮点数对象精确布局（24 字节）。
+ */
+struct PyFloatObject
+{
+    /** @brief 基础对象头（16 字节）。 */
+    PyObject obBase;
+    /** @brief IEEE-754 双精度浮点值（offset 16）。 */
+    double obFval;
+};
+
+static_assert(sizeof(PyFloatObject) == 24, "CPython 3.7 x64 Release PyFloatObject must be 24 bytes.");
+static_assert(offsetof(PyFloatObject, obFval) == 16, "PyFloatObject ob_fval offset mismatch.");
+
+/**
+ * @brief CPython 3.7.0 x64 Release 变长对象头（24 字节）。
+ */
+struct PyVarObject
+{
+    /** @brief 基础对象头。 */
+    PyObject obBase;
+    /** @brief 元素个数。 */
+    PySsize obSize;
+};
+
+static_assert(sizeof(PyVarObject) == 24, "CPython 3.7 x64 Release PyVarObject must be 24 bytes.");
+
+/**
+ * @brief CPython 模块方法定义项。
+ */
+struct PyMethodDef
+{
+    /** @brief 方法名称。 */
+    RawPtr<const char> mlName;
+    /** @brief 方法函数指针。 */
+    PyCFunctionPtr mlMeth;
+    /** @brief 调用约定标志位。 */
+    int mlFlags;
+    /** @brief 方法文档字符串。 */
+    RawPtr<const char> mlDoc;
+};
+
+/**
+ * @brief CPython 属性访问器定义项。
+ */
+struct PyGetSetDef
+{
+    /** @brief 属性名。 */
+    RawPtr<const char> name;
+    /** @brief 读取器回调。 */
+    RawPtr<GetterFunc> get;
+    /** @brief 写入器回调。 */
+    RawPtr<SetterFunc> set;
+    /** @brief 属性文档。 */
+    RawPtr<const char> doc;
+    /** @brief 透传上下文指针。 */
+    RawPtr<void> closure;
+};
+
+/**
+ * @brief CPython 3.7 模块定义基础头。
+ */
+struct PyModuleDefBase
+{
+    /** @brief 基础对象头。 */
+    PyObject obBase;
+    /** @brief 模块初始化函数。 */
+    RawPtr<auto() -> PyObjectPtr> mInit;
+    /** @brief 模块索引。 */
+    PySsize mIndex;
+    /** @brief 模块字典拷贝。 */
+    PyObjectPtr mCopy;
+};
+
+/**
+ * @brief CPython 3.7 扩展模块定义结构。
+ */
+struct PyModuleDef
+{
+    /** @brief 模块基础头。 */
+    PyModuleDefBase mBase;
+    /** @brief 模块名。 */
+    RawPtr<const char> mName;
+    /** @brief 模块文档。 */
+    RawPtr<const char> mDoc;
+    /** @brief 模块每解释器状态大小（-1 表示全局状态）。 */
+    PySsize mSize;
+    /** @brief 导出方法表。 */
+    RawPtr<PyMethodDef> mMethods;
+    /** @brief 多阶段初始化槽位。 */
+    RawPtr<void> mSlots;
+    /** @brief GC 遍历回调。 */
+    RawPtr<void> mTraverse;
+    /** @brief GC 清理回调。 */
+    RawPtr<void> mClear;
+    /** @brief 模块释放回调。 */
+    RawPtr<void> mFree;
+};
+
+/**
+ * @brief CPython 3.7.0 缓冲协议视图结构。
+ */
+struct PyBuffer
+{
+    /** @brief 连续内存数据基址。 */
+    RawPtr<void> buf;
+    /** @brief 导出缓冲区的源对象。 */
+    PyObjectPtr obj;
+    /** @brief 总字节长度。 */
+    PySsize len;
+    /** @brief 单元素字节大小。 */
+    PySsize itemSize;
+    /** @brief 是否只读。 */
+    int readonly;
+    /** @brief 维度数量。 */
+    int ndim;
+    /** @brief struct 格式描述符。 */
+    RawPtr<char> format;
+    /** @brief 各维度尺寸。 */
+    RawPtr<PySsize> shape;
+    /** @brief 各维度步长。 */
+    RawPtr<PySsize> strides;
+    /** @brief 子偏移表。 */
+    RawPtr<PySsize> subOffsets;
+    /** @brief 内部保留字段。 */
+    RawPtr<void> internal;
+};
+
+/**
+ * @brief CPython 3.7.0 x64 Release 精确对齐的 PyTypeObject（严格 400 字节）。
+ */
+struct PyTypeObject
+{
+    /** @brief 变长对象头（offset 0, 24B）。 */
+    PyVarObject obBase;
+    /** @brief 类型名称（offset 24）。 */
+    RawPtr<const char> tpName;
+    /** @brief 基础实例大小（offset 32）。 */
+    PySsize tpBasicsize;
+    /** @brief 变长项大小（offset 40）。 */
+    PySsize tpItemsize;
+    /** @brief 析构函数（offset 48）。 */
+    RawPtr<DestructorFunc> tpDealloc;
+    /** @brief CPython 3.7 保留打印槽（offset 56）。 */
+    RawPtr<void> tpPrint;
+    /** @brief 旧版 getattr（offset 64）。 */
+    RawPtr<void> tpGetattr;
+    /** @brief 旧版 setattr（offset 72）。 */
+    RawPtr<void> tpSetattr;
+    /** @brief 异步方法表（offset 80）。 */
+    RawPtr<void> tpAsAsync;
+    /** @brief repr 方法（offset 88）。 */
+    RawPtr<void> tpRepr;
+    /** @brief 数值协议表（offset 96）。 */
+    RawPtr<void> tpAsNumber;
+    /** @brief 序列协议表（offset 104）。 */
+    RawPtr<void> tpAsSequence;
+    /** @brief 映射协议表（offset 112）。 */
+    RawPtr<void> tpAsMapping;
+    /** @brief 哈希函数（offset 120）。 */
+    RawPtr<void> tpHash;
+    /** @brief 可调用入口（offset 128）。 */
+    RawPtr<TernaryFunc> tpCall;
+    /** @brief str 方法（offset 136）。 */
+    RawPtr<void> tpStr;
+    /** @brief 现代 getattro（offset 144）。 */
+    RawPtr<void> tpGetattro;
+    /** @brief 现代 setattro（offset 152）。 */
+    RawPtr<void> tpSetattro;
+    /** @brief 缓冲协议表（offset 160）。 */
+    RawPtr<void> tpAsBuffer;
+    /** @brief 类型标志位（offset 168，Windows x64 unsigned long 为 4 字节）。 */
+    unsigned long tpFlags;
+    /** @brief 类型文档（offset 176）。 */
+    RawPtr<const char> tpDoc;
+    /** @brief GC 遍历（offset 184）。 */
+    RawPtr<void> tpTraverse;
+    /** @brief GC 清理（offset 192）。 */
+    RawPtr<void> tpClear;
+    /** @brief 富比较（offset 200）。 */
+    RawPtr<void> tpRichcompare;
+    /** @brief 弱引用链偏移（offset 208）。 */
+    PySsize tpWeaklistoffset;
+    /** @brief 迭代器构造（offset 216）。 */
+    RawPtr<UnaryFunc> tpIter;
+    /** @brief 迭代器步进（offset 224）。 */
+    RawPtr<UnaryFunc> tpIternext;
+    /** @brief 方法表（offset 232）。 */
+    RawPtr<PyMethodDef> tpMethods;
+    /** @brief 成员表（offset 240）。 */
+    RawPtr<void> tpMembers;
+    /** @brief GetSet 属性表（offset 248）。 */
+    RawPtr<PyGetSetDef> tpGetset;
+    /** @brief 基类指针（offset 256）。 */
+    PyTypePtr tpBase;
+    /** @brief 类型字典（offset 264）。 */
+    PyObjectPtr tpDict;
+    /** @brief 描述符读取协议（offset 272）。 */
+    RawPtr<DescrGetFunc> tpDescrGet;
+    /** @brief 描述符写入协议（offset 280）。 */
+    RawPtr<DescrSetFunc> tpDescrSet;
+    /** @brief 实例字典偏移（offset 288）。 */
+    PySsize tpDictoffset;
+    /** @brief 初始化槽（offset 296）。 */
+    RawPtr<void> tpInit;
+    /** @brief 内存分配槽（offset 304）。 */
+    RawPtr<void> tpAlloc;
+    /** @brief 构造槽（offset 312）。 */
+    RawPtr<void> tpNew;
+    /** @brief 释放槽（offset 320）。 */
+    RawPtr<void> tpFree;
+    /** @brief GC 判定槽（offset 328）。 */
+    RawPtr<void> tpIsGc;
+    /** @brief 基类元组（offset 336）。 */
+    PyObjectPtr tpBases;
+    /** @brief MRO 元组（offset 344）。 */
+    PyObjectPtr tpMro;
+    /** @brief 内部缓存（offset 352）。 */
+    PyObjectPtr tpCache;
+    /** @brief 子类列表（offset 360）。 */
+    PyObjectPtr tpSubclasses;
+    /** @brief 弱引用列表（offset 368）。 */
+    PyObjectPtr tpWeaklist;
+    /** @brief 析构槽（offset 376）。 */
+    RawPtr<DestructorFunc> tpDel;
+    /** @brief 版本标签（offset 384）。 */
+    unsigned int tpVersionTag;
+    /** @brief 终结器（offset 392）。 */
+    RawPtr<DestructorFunc> tpFinalize;
+};
+
+static_assert(sizeof(PyTypeObject) == 400, "CPython 3.7 x64 Release PyTypeObject must be exactly 400 bytes.");
+static_assert(offsetof(PyTypeObject, tpDealloc) == 48, "tp_dealloc offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpCall) == 128, "tp_call offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpFlags) == 168, "tp_flags offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpDoc) == 176, "tp_doc offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpWeaklistoffset) == 208, "tp_weaklistoffset offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpIter) == 216, "tp_iter offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpIternext) == 224, "tp_iternext offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpGetset) == 248, "tp_getset offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpDescrGet) == 272, "tp_descr_get offset mismatch.");
+static_assert(offsetof(PyTypeObject, tpDescrSet) == 280, "tp_descr_set offset mismatch.");
+
+/** @brief CPython 3.7 模块 ABI 版本号。 */
+inline constexpr auto pyApiVersion { 1013 };
+
+/** @brief PyMethodDef 调用约定：位置参数元组。 */
+inline constexpr auto methVarargs { 0x0001 };
+
+/** @brief PyMethodDef 调用约定：无参数。 */
+inline constexpr auto methNoargs { 0x0004 };
+
+/** @brief PyTypeObject 默认标志位（CPython 3.7：Py_TPFLAGS_HAVE_STACKLESS_EXTENSION|Py_TPFLAGS_HAVE_VERSION_TAG）。 */
+inline constexpr unsigned long tpFlagsDefault { (1UL << 18) };
+
+/** @brief PyObject_GetBuffer 简易连续缓冲标志。 */
+inline constexpr auto pyBufSimple { 0 };
+
+/** @brief PyObject_RichCompareBool 小于比较操作符（CPython 3.7 Py_LT）。 */
+inline constexpr auto pyLt { 0 };
+
+/** @brief PyObject_RichCompareBool 相等比较操作符（CPython 3.7 Py_EQ）。 */
+inline constexpr auto pyEq { 2 };
+
+/** @brief CPython 3.7.0 python37_x64.dll 官方导出符号声明。 */
+extern "C"
+{
+    __declspec(dllimport) extern PyObject _Py_NoneStruct;
+    __declspec(dllimport) extern PyObject _Py_TrueStruct;
+    __declspec(dllimport) extern PyObject _Py_FalseStruct;
+    __declspec(dllimport) extern PyObjectPtr PyExc_TypeError;
+    __declspec(dllimport) extern PyObjectPtr PyExc_ValueError;
+    __declspec(dllimport) extern PyObjectPtr PyExc_RuntimeError;
+    __declspec(dllimport) extern PyObjectPtr PyExc_AttributeError;
+    __declspec(dllimport) extern PyTypeObject PyList_Type;
+    __declspec(dllimport) extern PyTypeObject PyTuple_Type;
+    __declspec(dllimport) extern PyTypeObject PyDict_Type;
+    __declspec(dllimport) extern PyTypeObject PyFloat_Type;
+    __declspec(dllimport) extern PyTypeObject PyLong_Type;
+    __declspec(dllimport) extern PyTypeObject PySet_Type;
+    __declspec(dllimport) extern PyTypeObject PyFrozenSet_Type;
+
+    __declspec(dllimport) auto _Py_Dealloc(PyObjectPtr obj) -> void;
+
+    __declspec(dllimport) auto PyModule_Create2(RawPtr<PyModuleDef> def, int apiVersion) -> PyObjectPtr;
+    __declspec(dllimport) auto PyType_Ready(PyTypePtr type) -> int;
+    __declspec(dllimport) auto PyType_GenericAlloc(PyTypePtr type, PySsize nitems) -> PyObjectPtr;
+    __declspec(dllimport) auto PyObject_Free(RawPtr<void> ptr) -> void;
+    __declspec(dllimport) auto PyObject_ClearWeakRefs(PyObjectPtr obj) -> void;
+
+    __declspec(dllimport) auto PyEval_SaveThread() -> PyThreadStatePtr;
+    __declspec(dllimport) auto PyEval_RestoreThread(PyThreadStatePtr state) -> void;
+
+    __declspec(dllimport) auto PyDict_New() -> PyObjectPtr;
+    __declspec(dllimport) auto PyDict_GetItem(PyObjectPtr dict, PyObjectPtr key) -> PyObjectPtr;
+    __declspec(dllimport) auto PyDict_GetItemString(PyObjectPtr dict, RawPtr<const char> key) -> PyObjectPtr;
+    __declspec(dllimport) auto PyDict_SetItem(PyObjectPtr dict, PyObjectPtr key, PyObjectPtr val) -> int;
+    __declspec(dllimport) auto PyDict_Clear(PyObjectPtr dict) -> void;
+    __declspec(dllimport) auto PyDict_Next(PyObjectPtr dict, RawPtr<PySsize> pos, RawPtr<PyObjectPtr> key, RawPtr<PyObjectPtr> val) -> int;
+    __declspec(dllimport) auto PyDict_Size(PyObjectPtr dict) -> PySsize;
+    __declspec(dllimport) auto PyDict_DelItem(PyObjectPtr dict, PyObjectPtr key) -> int;
+
+    __declspec(dllimport) auto PyTuple_New(PySsize size) -> PyObjectPtr;
+    __declspec(dllimport) auto PyTuple_Size(PyObjectPtr tuple) -> PySsize;
+    __declspec(dllimport) auto PyTuple_GetItem(PyObjectPtr tuple, PySsize idx) -> PyObjectPtr;
+    __declspec(dllimport) auto PyTuple_SetItem(PyObjectPtr tuple, PySsize idx, PyObjectPtr item) -> int;
+
+    __declspec(dllimport) auto PyList_New(PySsize size) -> PyObjectPtr;
+    __declspec(dllimport) auto PyList_Size(PyObjectPtr list) -> PySsize;
+    __declspec(dllimport) auto PyList_GetItem(PyObjectPtr list, PySsize idx) -> PyObjectPtr;
+    __declspec(dllimport) auto PyList_SetItem(PyObjectPtr list, PySsize idx, PyObjectPtr item) -> int;
+    __declspec(dllimport) auto PyList_Append(PyObjectPtr list, PyObjectPtr item) -> int;
+
+    __declspec(dllimport) auto PyLong_FromLongLong(long long val) -> PyObjectPtr;
+    __declspec(dllimport) auto PyLong_AsLongLong(PyObjectPtr obj) -> long long;
+    __declspec(dllimport) auto PyFloat_AsDouble(PyObjectPtr obj) -> double;
+    __declspec(dllimport) auto PyFloat_FromDouble(double val) -> PyObjectPtr;
+    __declspec(dllimport) auto PyUnicode_FromString(RawPtr<const char> str) -> PyObjectPtr;
+    __declspec(dllimport) auto PyUnicode_InternFromString(RawPtr<const char> str) -> PyObjectPtr;
+    __declspec(dllimport) auto PyBool_FromLong(long val) -> PyObjectPtr;
+
+    __declspec(dllimport) auto PyObject_Call(PyObjectPtr callable, PyObjectPtr args, PyObjectPtr kwargs) -> PyObjectPtr;
+    __declspec(dllimport) auto PyObject_CallFunctionObjArgs(PyObjectPtr callable, ...) -> PyObjectPtr;
+    __declspec(dllimport) auto PyObject_CallMethod(PyObjectPtr obj, RawPtr<const char> name, RawPtr<const char> format, ...) -> PyObjectPtr;
+    __declspec(dllimport) auto PyObject_GetAttr(PyObjectPtr obj, PyObjectPtr name) -> PyObjectPtr;
+    __declspec(dllimport) auto PyObject_SetAttr(PyObjectPtr obj, PyObjectPtr name, PyObjectPtr val) -> int;
+    __declspec(dllimport) auto PyObject_HasAttr(PyObjectPtr obj, PyObjectPtr name) -> int;
+    __declspec(dllimport) auto PyObject_IsTrue(PyObjectPtr obj) -> int;
+    __declspec(dllimport) auto PyObject_Length(PyObjectPtr obj) -> PySsize;
+    __declspec(dllimport) auto PyObject_GetIter(PyObjectPtr obj) -> PyObjectPtr;
+    __declspec(dllimport) auto PyIter_Next(PyObjectPtr iter) -> PyObjectPtr;
+    __declspec(dllimport) auto PyCallable_Check(PyObjectPtr obj) -> int;
+    __declspec(dllimport) auto PyDict_Values(PyObjectPtr dict) -> PyObjectPtr;
+    __declspec(dllimport) auto PySet_New(PyObjectPtr iterable) -> PyObjectPtr;
+    __declspec(dllimport) auto PySet_Add(PyObjectPtr set, PyObjectPtr key) -> int;
+    __declspec(dllimport) auto PySet_Size(PyObjectPtr anyset) -> PySsize;
+    __declspec(dllimport) auto PySet_Contains(PyObjectPtr anyset, PyObjectPtr key) -> int;
+    __declspec(dllimport) auto PySequence_Contains(PyObjectPtr seq, PyObjectPtr value) -> int;
+    __declspec(dllimport) auto PyNumber_Add(PyObjectPtr o1, PyObjectPtr o2) -> PyObjectPtr;
+    __declspec(dllimport) auto PyObject_IsInstance(PyObjectPtr inst, PyObjectPtr cls) -> int;
+    __declspec(dllimport) auto PyType_IsSubtype(PyTypePtr a, PyTypePtr b) -> int;
+    __declspec(dllimport) auto PyObject_SelfIter(PyObjectPtr obj) -> PyObjectPtr;
+    __declspec(dllimport) auto PyObject_RichCompareBool(PyObjectPtr o1, PyObjectPtr o2, int opid) -> int;
+    __declspec(dllimport) auto PyObject_GetBuffer(PyObjectPtr exporter, RawPtr<PyBuffer> view, int flags) -> int;
+    __declspec(dllimport) auto PyBuffer_Release(RawPtr<PyBuffer> view) -> void;
+
+    __declspec(dllimport) auto PyMethod_New(PyObjectPtr func, PyObjectPtr self) -> PyObjectPtr;
+    __declspec(dllimport) auto PyWeakref_NewRef(PyObjectPtr ob, PyObjectPtr callback) -> PyObjectPtr;
+    __declspec(dllimport) auto PyModule_GetDict(PyObjectPtr mod) -> PyObjectPtr;
+
+    __declspec(dllimport) auto PyArg_ParseTuple(PyObjectPtr args, RawPtr<const char> format, ...) -> int;
+    __declspec(dllimport) auto Py_BuildValue(RawPtr<const char> format, ...) -> PyObjectPtr;
+
+    __declspec(dllimport) auto PyErr_Occurred() -> PyObjectPtr;
+    __declspec(dllimport) auto PyErr_ExceptionMatches(PyObjectPtr exc) -> int;
+    __declspec(dllimport) auto PyErr_Clear() -> void;
+    __declspec(dllimport) auto PyErr_SetString(PyObjectPtr exc, RawPtr<const char> msg) -> void;
+    __declspec(dllimport) auto PyErr_Format(PyObjectPtr exc, RawPtr<const char> format, ...) -> PyObjectPtr;
+}
+
+/**
+ * @brief 零调用开销地尝试从常见数值对象提取 double（PyFloat 直接读寄存器，PyLong 走转换）。
+ * @param obj 输入对象指针。
+ * @param outVal 成功时写入的双精度浮点值。
+ * @returns 若为标准 float/int 且未发生错误返回 true，否则返回 false（并保证清除或未产生异常）。
+ */
+[[nodiscard]] inline auto TryFastExtractDouble(PyObjectPtr obj, double& outVal) noexcept -> bool
+{
+    if (obj == nullptr)
+        return false;
+    if (obj->obType == &PyFloat_Type)
+    {
+        outVal = reinterpret_cast<RawPtr<const PyFloatObject>>(obj)->obFval;
+        return true;
+    }
+    if (obj->obType == &PyLong_Type)
+    {
+        const auto v { PyFloat_AsDouble(obj) };
+        if (v == -1.0 && PyErr_Occurred() != nullptr)
+        {
+            PyErr_Clear();
+            return false;
+        }
+        outVal = v;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * @brief 判断对象是否为标准 set 或 frozenset（或其子类）。
+ * @param obj 待检测对象。
+ * @returns 若支持 O(1) PySet_Contains/PySet_Size 返回 true。
+ */
+[[nodiscard]] inline auto IsAnySetObject(PyObjectPtr obj) noexcept -> bool
+{
+    if (obj == nullptr)
+        return false;
+    auto* tp { obj->obType };
+    return tp == &PySet_Type || tp == &PyFrozenSet_Type
+        || PyType_IsSubtype(tp, &PySet_Type) != 0
+        || PyType_IsSubtype(tp, &PyFrozenSet_Type) != 0;
+}
+
+/**
+ * @brief 获取 CPython 全局 None 单例指针（非拥有）。
+ * @returns Py_None 非拥有指针。
+ */
+[[nodiscard]] inline auto PyNone() noexcept -> PyObjectPtr
+{
+    return &_Py_NoneStruct;
+}
+
+/**
+ * @brief 获取 CPython 全局 True 单例指针（非拥有）。
+ * @returns Py_True 非拥有指针。
+ */
+[[nodiscard]] inline auto PyTrue() noexcept -> PyObjectPtr
+{
+    return &_Py_TrueStruct;
+}
+
+/**
+ * @brief 获取 CPython 全局 False 单例指针（非拥有）。
+ * @returns Py_False 非拥有指针。
+ */
+[[nodiscard]] inline auto PyFalse() noexcept -> PyObjectPtr
+{
+    return &_Py_FalseStruct;
+}
+
+/**
+ * @brief 增加对象引用计数（忽略空指针）。
+ * @param obj 目标对象指针。
+ */
+inline auto PyIncRef(PyObjectPtr obj) noexcept -> void
+{
+    if (obj != nullptr)
+        ++obj->obRefcnt;
+}
+
+/**
+ * @brief 减少对象引用计数并在归零时释放（忽略空指针）。
+ * @param obj 目标对象指针。
+ */
+inline auto PyDecRef(PyObjectPtr obj) noexcept -> void
+{
+    if (obj != nullptr && --obj->obRefcnt == 0)
+        _Py_Dealloc(obj);
+}
+
+/**
+ * @brief 返回带新增引用的 None 单例（用于 C-API 正常返回 None）。
+ * @returns 拥有引用的 Py_None。
+ */
+[[nodiscard]] inline auto ReturnPyNone() noexcept -> PyObjectPtr
+{
+    auto* noneObj { PyNone() };
+    PyIncRef(noneObj);
+    return noneObj;
+}
+
+/**
+ * @brief 独占拥有 CPython 对象引用的零开销 RAII 句柄，防止异常或早退导致引用计数泄漏。
+ */
+class PyRef final
+{
+public:
+    /** @brief 默认构造空句柄。 */
+    constexpr PyRef() noexcept = default;
+
+    /**
+     * @brief 从已有新引用构造句柄（接管所有权，不增加引用计数）。
+     * @param owned 已拥有引用的指针。
+     */
+    constexpr explicit PyRef(PyObjectPtr owned) noexcept : ptr { owned } {}
+
+    /** @brief 禁止拷贝，避免隐式引用计数操作。 */
+    PyRef(const PyRef&) = delete;
+
+    /** @brief 禁止拷贝赋值。 */
+    auto operator=(const PyRef&) -> PyRef& = delete;
+
+    /**
+     * @brief 移动构造，转移引用所有权。
+     * @param other 源句柄。
+     */
+    constexpr PyRef(PyRef&& other) noexcept : ptr { std::exchange(other.ptr, nullptr) } {}
+
+    /**
+     * @brief 移动赋值，先释放当前引用再接管新引用。
+     * @param other 源句柄。
+     * @returns 当前句柄引用。
+     */
+    auto operator=(PyRef&& other) noexcept -> PyRef&
+    {
+        if (this != &other)
+        {
+            PyDecRef(ptr);
+            ptr = std::exchange(other.ptr, nullptr);
+        }
+        return *this;
+    }
+
+    /** @brief 析构时自动递减引用计数。 */
+    ~PyRef() noexcept
+    {
+        PyDecRef(ptr);
+    }
+
+    /**
+     * @brief 从借用引用构造新拥有句柄（自动 PyIncRef）。
+     * @param borrowed 借用指针。
+     * @returns 拥有新引用的 PyRef。
+     */
+    [[nodiscard]] static auto Borrow(PyObjectPtr borrowed) noexcept -> PyRef
+    {
+        PyIncRef(borrowed);
+        return PyRef { borrowed };
+    }
+
+    /**
+     * @brief 接管已拥有引用（不递增计数）。
+     * @param owned 已拥有指针。
+     * @returns 接管后的 PyRef。
+     */
+    [[nodiscard]] static constexpr auto Adopt(PyObjectPtr owned) noexcept -> PyRef
+    {
+        return PyRef { owned };
+    }
+
+    /**
+     * @brief 获取底层非拥有指针。
+     * @returns 原始 PyObjectPtr。
+     */
+    [[nodiscard]] constexpr auto Get() const noexcept -> PyObjectPtr
+    {
+        return ptr;
+    }
+
+    /**
+     * @brief 释放所有权并返回原始指针（常用于返回给 CPython 调用方）。
+     * @returns 转移所有权后的 PyObjectPtr。
+     */
+    [[nodiscard]] constexpr auto Release() noexcept -> PyObjectPtr
+    {
+        return std::exchange(ptr, nullptr);
+    }
+
+    /**
+     * @brief 销毁当前对象并重置为空或新拥有指针。
+     * @param next 新的已拥有指针。
+     */
+    auto Reset(PyObjectPtr next = nullptr) noexcept -> void
+    {
+        PyDecRef(ptr);
+        ptr = next;
+    }
+
+    /**
+     * @brief 判断是否持有非空对象。
+     * @returns 非空返回 true。
+     */
+    [[nodiscard]] constexpr explicit operator bool() const noexcept
+    {
+        return ptr != nullptr;
+    }
+
+private:
+    /** @brief 托管的 CPython 对象指针。 */
+    PyObjectPtr ptr {};
+};
+
+/**
+ * @brief CPython 缓冲协议视图 RAII 守卫，保证离开作用域自动 PyBuffer_Release。
+ */
+class PyBufferGuard final
+{
+public:
+    /** @brief 默认构造未绑定视图。 */
+    constexpr PyBufferGuard() noexcept = default;
+
+    /** @brief 禁止拷贝。 */
+    PyBufferGuard(const PyBufferGuard&) = delete;
+    auto operator=(const PyBufferGuard&) -> PyBufferGuard& = delete;
+
+    /** @brief 析构时释放已获取的缓冲视图。 */
+    ~PyBufferGuard() noexcept
+    {
+        if (acquired)
+            PyBuffer_Release(&view);
+    }
+
+    /**
+     * @brief 尝试从导出者对象获取简单只读连续缓冲区。
+     * @param exporter 支持 buffer protocol 的对象（如 array('d') / memoryview / bytes）。
+     * @returns 成功返回 true。
+     */
+    [[nodiscard]] auto Acquire(PyObjectPtr exporter) noexcept -> bool
+    {
+        if (acquired)
+        {
+            PyBuffer_Release(&view);
+            acquired = false;
+        }
+        acquired = (PyObject_GetBuffer(exporter, &view, pyBufSimple) == 0);
+        return acquired;
+    }
+
+    /**
+     * @brief 获取缓冲视图引用。
+     * @returns 只读 PyBuffer 引用。
+     */
+    [[nodiscard]] constexpr auto View() const noexcept -> const PyBuffer&
+    {
+        return view;
+    }
+
+private:
+    /** @brief 底层 CPython 缓冲视图。 */
+    PyBuffer view {};
+    /** @brief 是否已成功持有视图。 */
+    bool acquired {};
+};
+
+/**
+ * @brief CPython GIL 释放守卫：进入原生纯计算区时释放 GIL，离开作用域自动恢复。
+ * @note 持有期间禁止访问任何 CPython API 或 PyObject 内存。
+ */
+class GilReleaseGuard final
+{
+public:
+    /** @brief 构造并立即释放当前线程持有的 GIL。 */
+    GilReleaseGuard() noexcept : savedState { PyEval_SaveThread() } {}
+
+    /** @brief 禁止拷贝与移动。 */
+    GilReleaseGuard(const GilReleaseGuard&) = delete;
+    auto operator=(const GilReleaseGuard&) -> GilReleaseGuard& = delete;
+
+    /** @brief 析构并恢复 GIL。 */
+    ~GilReleaseGuard() noexcept
+    {
+        if (savedState != nullptr)
+            PyEval_RestoreThread(savedState);
+    }
+
+private:
+    /** @brief 保存的线程状态句柄。 */
+    PyThreadStatePtr savedState {};
+};
+}
