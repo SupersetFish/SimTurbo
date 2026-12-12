@@ -161,7 +161,6 @@ def _load_algos_or_reference():
             if is_destination_fn(node):
                 end_cost = 0.0 if cost_fn is None else cost_fn(node, None)
                 yield _RefPath(path, g + end_cost)
-                continue
             for nbr in get_neighbors_fn(node):
                 if nbr in visited:
                     continue
