@@ -413,7 +413,7 @@ def test_1_native_load_and_profiler():
     assert_true(mod is not None, "L2 native simturbo_native_x64.pyd failed to load: " + get_native_status())
     ver, feat, threads = mod.get_build_info()
     assert_true(
-        ver == "1.0.1" and "C++23" in feat and "AVX2" in feat and "AOP" in feat and "Pacing" in feat and "Watchdog" in feat and threads >= 1,
+        ver == "1.1.0" and "C++23" in feat and "AVX2" in feat and "AOP" in feat and "Pacing" in feat and "Watchdog" in feat and threads >= 1,
         "Unexpected build info: " + str((ver, feat, threads)),
     )
 
@@ -1931,7 +1931,7 @@ def test_14_l30_native_graph_shortest_path():
     nat = load_native(force_retry=True)
     assert_true(nat is not None and hasattr(nat, "fast_shortest_path_gen"), "Native fast_shortest_path_gen must exist!")
     ver, _, _ = nat.get_build_info()
-    assert_eq(ver, "1.0.1", "Native module version must be 1.0.1")
+    assert_eq(ver, "1.1.0", "Native module version must be 1.1.0")
 
     # 载入 EA 真实 core.zip -> algos.Path & algos.shortest_path_gen 进行 100% 黄金对照（CI 环境使用参考实现）
     algos = _load_algos_or_reference()
@@ -11931,4 +11931,4 @@ if __name__ == "__main__":
     test_40_local_compatibility()
     test_41_opt_in_updates()
     stage4_benchmarks()
-    print("\nALL 4 STAGES (SimTurbo v1.0.1 C++23 AVX2) PASSED 100%!")
+    print("\nALL 4 STAGES (SimTurbo v1.1.0 C++23 AVX2) PASSED 100%!")

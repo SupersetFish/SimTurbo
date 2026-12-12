@@ -18,7 +18,7 @@
 <details>
 <summary><strong>GitHub CLI で ZIP とネイティブライブラリを検証</strong></summary>
 
-導入前にリリース時のコミットで [Python コード](src/)、[ネイティブコード](native/)、[ビルド手順](.github/workflows/ci-release.yml) を確認してください。[GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) を使い、ダウンロード先で ZIP を、展開先で `.pyd` を検証します。`v1.0.1` は実際のバージョンに置き換えてください。
+導入前にリリース時のコミットで [Python コード](src/)、[ネイティブコード](native/)、[ビルド手順](.github/workflows/ci-release.yml) を確認してください。[GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) を使い、ダウンロード先で ZIP を、展開先で `.pyd` を検証します。`v1.1.0` は実際のバージョンに置き換えてください。
 
 ```powershell
 $repo = "SupersetFish/SimTurbo"
@@ -26,7 +26,7 @@ $workflow = "$repo/.github/workflows/ci-release.yml"
 $verify = @("--repo", $repo, "--signer-workflow", $workflow,
             "--deny-self-hosted-runners")
 
-gh attestation verify .\SimTurbo_v1.0.1.zip @verify
+gh attestation verify .\SimTurbo_v1.1.0.zip @verify
 ```
 
 展開した SimTurbo フォルダーでも検証します。
@@ -71,7 +71,7 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.status` | 動作状況、バージョン、各機能を確認します。 |
 | `simturbo.l1 on` / `simturbo.l1 off` | 同じセーブで高速化の有無を比較します。 |
 | `simturbo.l1 save_on` / `simturbo.l1 save_off` | 再起動後も設定を保持します。 |
-| `simturbo.mod <id> on` / `simturbo.mod <id> off` | 個別の機能を切り替えます。main では `simturbo.modules` で ID を確認できます。 |
+| `simturbo.mod <id> on` / `simturbo.mod <id> off` | 個別の機能を切り替えます。`simturbo.modules` で ID を確認できます。 |
 | `simturbo.topk <1–12>` | 同種の家具の候補数を指定します。 |
 | `simturbo.diag` | タイムラインへの介入記録を表示します。 |
 | `simprof.status` / `simprof.dump` | 計測結果の表示と書き出しには計測用 Mod が必要です。 |
@@ -80,9 +80,9 @@ SFU や Simulation Timeline Unclogger の検出時は重複する処理を譲り
 
 </details>
 
-## main ブランチの新機能
+## v1.1.0 の新機能
 
-**以下はソースに追加された機能で、配布中の v1.0.1 には含まれません。各バージョンのリリースノートをご確認ください。**
+ゲームの互換性はオフラインで確認します。更新通知は任意で、同意した場合のみ通信します。
 
 Mods 直下に SimTurbo フォルダーを置きます。[オフライン検査](src/simturbo_l1/compat.py) が起動時に 94 項目を確認し、変更のある機能を停止します。ゲームのアーカイブがない場合や Python ABI が合わない場合は加速を停止します。`simturbo.compat` または `SimTurbo_Compatibility.json` で結果を確認できます。すべての Mod との互換性を保証するものではありません。
 

@@ -18,7 +18,7 @@
 <details>
 <summary><strong>GitHub CLI로 ZIP과 네이티브 라이브러리 검증</strong></summary>
 
-설치 전에 해당 릴리스 커밋의 [Python 소스](src/), [네이티브 소스](native/), [빌드 과정](.github/workflows/ci-release.yml)을 확인하세요. [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)로 다운로드 폴더에서 ZIP을 검증한 다음 압축을 푼 폴더에서 `.pyd`를 검증하세요. `v1.0.1`은 실제 버전으로 바꿔 주세요.
+설치 전에 해당 릴리스 커밋의 [Python 소스](src/), [네이티브 소스](native/), [빌드 과정](.github/workflows/ci-release.yml)을 확인하세요. [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)로 다운로드 폴더에서 ZIP을 검증한 다음 압축을 푼 폴더에서 `.pyd`를 검증하세요. `v1.1.0`은 실제 버전으로 바꿔 주세요.
 
 ```powershell
 $repo = "SupersetFish/SimTurbo"
@@ -26,7 +26,7 @@ $workflow = "$repo/.github/workflows/ci-release.yml"
 $verify = @("--repo", $repo, "--signer-workflow", $workflow,
             "--deny-self-hosted-runners")
 
-gh attestation verify .\SimTurbo_v1.0.1.zip @verify
+gh attestation verify .\SimTurbo_v1.1.0.zip @verify
 ```
 
 압축을 푼 SimTurbo 폴더에서도 확인하세요.
@@ -71,7 +71,7 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.status` | 가속 상태, 버전 및 기능을 확인합니다. |
 | `simturbo.l1 on` / `simturbo.l1 off` | 같은 저장 파일에서 가속 전후를 비교합니다. |
 | `simturbo.l1 save_on` / `simturbo.l1 save_off` | 다시 시작해도 설정을 유지합니다. |
-| `simturbo.mod <id> on` / `simturbo.mod <id> off` | 기능을 개별 전환합니다. main에서는 `simturbo.modules`로 ID를 확인하세요. |
+| `simturbo.mod <id> on` / `simturbo.mod <id> off` | 기능을 개별 전환합니다. `simturbo.modules`로 ID를 확인하세요. |
 | `simturbo.topk <1–12>` | 같은 종류의 가구 후보 수를 설정합니다. |
 | `simturbo.diag` | 시간축 개입 기록을 확인합니다. |
 | `simprof.status` / `simprof.dump` | 선택형 프로파일러로 시간을 확인하거나 보고서를 저장합니다. |
@@ -80,9 +80,9 @@ SFU 또는 Simulation Timeline Unclogger를 감지하면 중복 기능을 양보
 
 </details>
 
-## main 브랜치의 새 기능
+## v1.1.0의 새 기능
 
-**다음 기능은 소스에 추가됐으며 현재 배포 중인 v1.0.1에는 포함되지 않습니다. 설치 전 해당 릴리스 노트를 확인하세요.**
+게임 호환성은 오프라인으로 검사합니다. 업데이트 알림은 선택 사항이며 동의한 경우에만 인터넷에 연결합니다.
 
 Mods 바로 아래에 SimTurbo 폴더를 넣으세요. [오프라인 검사](src/simturbo_l1/compat.py)가 시작 시 94개 항목을 확인하고 변경된 기능을 중지합니다. 게임 아카이브가 없거나 Python ABI가 맞지 않으면 가속을 끕니다. `simturbo.compat` 또는 `SimTurbo_Compatibility.json`에서 확인하세요. 모든 모드와의 호환성을 보장하지는 않습니다.
 

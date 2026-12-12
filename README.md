@@ -18,7 +18,7 @@ Reduce simulation lag on busy lots in *The Sims 4*.
 <details>
 <summary><strong>Verify the ZIP and native library with GitHub CLI</strong></summary>
 
-Before installing, review the [source](src/), [native code](native/) and [build workflow](.github/workflows/ci-release.yml) at the release commit. With [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify), run these commands in the download folder, then in the extracted folder. Replace `v1.0.1` with your version.
+Before installing, review the [source](src/), [native code](native/) and [build workflow](.github/workflows/ci-release.yml) at the release commit. With [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify), run these commands in the download folder, then in the extracted folder. Replace `v1.1.0` with your version.
 
 ```powershell
 $repo = "SupersetFish/SimTurbo"
@@ -26,7 +26,7 @@ $workflow = "$repo/.github/workflows/ci-release.yml"
 $verify = @("--repo", $repo, "--signer-workflow", $workflow,
             "--deny-self-hosted-runners")
 
-gh attestation verify .\SimTurbo_v1.0.1.zip @verify
+gh attestation verify .\SimTurbo_v1.1.0.zip @verify
 ```
 
 Run the verifier in the extracted SimTurbo folder as well.
@@ -71,7 +71,7 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.status` | Check the accelerator, version and active modules. |
 | `simturbo.l1 on` / `simturbo.l1 off` | Switch acceleration on or off for a same-save comparison. |
 | `simturbo.l1 save_on` / `simturbo.l1 save_off` | Keep the setting after restarting. |
-| `simturbo.mod <id> on` / `simturbo.mod <id> off` | Toggle a module using the ID shown by `simturbo.modules` on main. |
+| `simturbo.mod <id> on` / `simturbo.mod <id> off` | Toggle a module using the ID shown by `simturbo.modules`. |
 | `simturbo.topk <1–12>` | Set the candidate limit for identical furniture. |
 | `simturbo.diag` | Show recorded timeline interventions. |
 | `simprof.status` / `simprof.dump` | Show timing data or export a report with the optional profiler. |
@@ -80,9 +80,9 @@ With SFU or Simulation Timeline Unclogger, SimTurbo tries to yield overlapping h
 
 </details>
 
-## What’s on main
+## What’s new in v1.1.0
 
-**The following changes are in the source tree. The current v1.0.1 download predates them. Check the release notes before installing.**
+Game compatibility checks run offline. Release notifications are optional and require your permission.
 
 Install the SimTurbo folder directly under Mods. At startup [the offline checker](src/simturbo_l1/compat.py) compares 94 script contracts with the reviewed game build before loading native code. A mismatch disables the affected optimizations for that session. Missing game archives or an unsupported Python ABI disable acceleration. Check `simturbo.compat` or `SimTurbo_Compatibility.json`. A match cannot guarantee compatibility with every save or third-party mod.
 

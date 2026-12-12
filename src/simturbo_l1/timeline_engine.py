@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-SimTurbo v1.0.1 原创时间轴引擎（全自研 C++23 闭环自适应节拍器 + 确定性死锁卫士 + 智能软检测共存）
+SimTurbo v1.1.0 原创时间轴引擎（全自研 C++23 闭环自适应节拍器 + 确定性死锁卫士 + 智能软检测共存）
 
 核心设计原则（100% 原创技术路线，绝不抄袭社区 Mod）：
   1. pacing_controller（NativePacingController）：

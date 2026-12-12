@@ -310,7 +310,7 @@ namespace BBXY::SimTurbo
 [[nodiscard]] auto PyGetBuildInfo(PyObjectPtr, PyObjectPtr) noexcept -> PyObjectPtr
 {
     const auto hw { static_cast<long long>(std::thread::hardware_concurrency()) };
-    return Py_BuildValue("(ssL)", "1.0.1", "BBXY-C++23/AVX2/GIL-Free/SoA/AStar/Graph/Eval/Curve/AOP/Pacing/Watchdog", hw);
+    return Py_BuildValue("(ssL)", "1.1.0", "BBXY-C++23/AVX2/GIL-Free/SoA/AStar/Graph/Eval/Curve/AOP/Pacing/Watchdog", hw);
 }
 
 /**
@@ -1389,7 +1389,7 @@ PyMethodDef moduleMethods[] {
 PyModuleDef moduleDef {
     .mBase = { { 1, nullptr }, nullptr, 0, nullptr },
     .mName = "simturbo_native_x64",
-    .mDoc = "SimTurbo v1.0.1 native simulation accelerator written in C++23 with AVX2 SIMD and GIL-free execution.",
+    .mDoc = "SimTurbo v1.1.0 native simulation accelerator written in C++23 with AVX2 SIMD and GIL-free execution.",
     .mSize = -1,
     .mMethods = moduleMethods,
     .mSlots = nullptr,

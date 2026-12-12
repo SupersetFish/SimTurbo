@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-SimTurbo v1.0.1 (C++23 Native) - 游戏内控制台热切换与诊断命令
+SimTurbo v1.1.0 (C++23 Native) - 游戏内控制台热切换与诊断命令
 用法（Ctrl+Shift+C）:
-  simturbo.status              查看总开关、v1.0.1 原生引擎状态、节拍器与死锁卫士遥测及统计
+  simturbo.status              查看总开关、v1.1.0 原生引擎状态、节拍器与死锁卫士遥测及统计
   simturbo.diag                查看确定性死锁卫士熔断记录（精准溯源卡死时间轴的坏 Mod / 元素）
   simturbo.l1 on               热开启全部原生加速（并自动切换 Profiler 阶段）
   simturbo.l1 off              热关闭并无损还原全部原版实现（切回 BASELINE 对比）

@@ -68,7 +68,7 @@ def build_ts4script(pkg_name, out_filename):
 def write_default_cfg():
     cfg_path = os.path.join(DIST_DIR, "SimTurbo_L1.cfg")
     content = (
-        "# SimTurbo v1.0.1 (C++23 + AVX2 Native) Configuration\n"
+        "# SimTurbo v1.1.0 (C++23 + AVX2 Native) Configuration\n"
         "# All native acceleration modules, adaptive pacing, and deterministic watchdog are enabled by default.\n"
         "# Automatically yields (COEXIST) when SFU v3 or Simulation Timeline Unclogger is detected.\n"
         "# In-game cheat console (Ctrl+Shift+C): simturbo.status | simturbo.diag | simturbo.l1 on|off\n\n"

@@ -18,7 +18,7 @@
 <details>
 <summary><strong>用 GitHub CLI 核验压缩包和原生库</strong></summary>
 
-安装前请在发布版本对应的提交中检查 [Python 源码](src/)、[原生源码](native/) 和 [构建流程](.github/workflows/ci-release.yml)。使用 [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)，先在下载目录验证 ZIP，再到解压目录验证 `.pyd`。请把 `v1.0.1` 换成实际版本。
+安装前请在发布版本对应的提交中检查 [Python 源码](src/)、[原生源码](native/) 和 [构建流程](.github/workflows/ci-release.yml)。使用 [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)，先在下载目录验证 ZIP，再到解压目录验证 `.pyd`。请把 `v1.1.0` 换成实际版本。
 
 ```powershell
 $repo = "SupersetFish/SimTurbo"
@@ -26,7 +26,7 @@ $workflow = "$repo/.github/workflows/ci-release.yml"
 $verify = @("--repo", $repo, "--signer-workflow", $workflow,
             "--deny-self-hosted-runners")
 
-gh attestation verify .\SimTurbo_v1.0.1.zip @verify
+gh attestation verify .\SimTurbo_v1.1.0.zip @verify
 ```
 
 再进入解压出的 SimTurbo 文件夹验证原生库。
@@ -71,7 +71,7 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 | `simturbo.status` | 查看加速状态、版本及模块开关。 |
 | `simturbo.l1 on` / `simturbo.l1 off` | 在同一存档中切换加速，对比前后表现。 |
 | `simturbo.l1 save_on` / `simturbo.l1 save_off` | 将总开关设置保存到下次启动。 |
-| `simturbo.mod <id> on` / `simturbo.mod <id> off` | 切换单项功能。main 分支可用 `simturbo.modules` 查看 ID。 |
+| `simturbo.mod <id> on` / `simturbo.mod <id> off` | 切换单项功能。可用 `simturbo.modules` 查看 ID。 |
 | `simturbo.topk <1–12>` | 设置同类家具候选数上限。 |
 | `simturbo.diag` | 查看时间轴卡顿干预记录。 |
 | `simprof.status` / `simprof.dump` | 查看耗时或导出报告，需要性能分析器。 |
@@ -80,9 +80,9 @@ Documents\Electronic Arts\The Sims 4\Mods\SimTurbo\
 
 </details>
 
-## main 分支的新功能
+## v1.1.0 新功能
 
-**以下功能已加入源码，当前可下载的 v1.0.1 尚未包含。安装前请查看对应版本的发行说明。**
+游戏兼容性检查全程离线。新版提醒是可选组件，只有你同意后才会联网。
 
 将 SimTurbo 文件夹直接放在 Mods 下。启动时，[本地检查器](src/simturbo_l1/compat.py) 会先核对 94 项游戏脚本契约，再决定是否加载原生库。检测到差异时，本次运行跳过相关优化。找不到游戏归档或 Python ABI 不匹配时，停用加速。用 `simturbo.compat` 或同目录的 `SimTurbo_Compatibility.json` 查看结果。通过检查不保证所有存档和其他模组都能兼容。
 

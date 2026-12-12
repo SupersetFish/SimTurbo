@@ -1164,7 +1164,7 @@ inline PyTypeObject AopBoundMethodType {
     AopBoundMethodCall,
     nullptr, nullptr, nullptr, nullptr,
     tpFlagsDefaultGc,
-    "Pooled bound method for SimTurbo v1.0.1 AOP pipeline.",
+    "Pooled bound method for SimTurbo v1.1.0 AOP pipeline.",
     AopBoundMethodTraverse, AopBoundMethodClear, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, aopBoundMethodGetSet,
     nullptr, nullptr, nullptr, nullptr,
