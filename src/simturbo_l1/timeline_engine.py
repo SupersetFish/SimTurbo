@@ -416,7 +416,7 @@ def _make_watchdog_simulate(orig_simulate):
 
                 CONFIG.record_stat("watchdog_interventions", 1)
                 logger.warn(
-                    "[SimTurbo Watchdog] 检测到确定性零推进活锁 (reason={}, ticks={}, ms={:.1f})，安全终止肇事元素: {} [mod={}] ({})",
+                    "[SimTurbo Watchdog] Deterministic zero-progress livelock detected (reason={}, ticks={}, ms={:.1f}); invoking hard_stop on {} [mod={}] ({})",
                     "LIVELOCK" if verdict == 1 else "STALL_MS",
                     stuck_ticks,
                     stuck_ms,
@@ -536,7 +536,7 @@ def install():
                 ts_cls.update = _make_pacing_update(orig_upd, services, ts_logger)
         else:
             logger.info(
-                "[SimTurbo] 检测到外部时间片调度器 ({})，pacing_controller 自动进入无冲突让权模式。",
+                "[SimTurbo] External timeline scheduler detected ({}); pacing_controller entering COEXIST mode.",
                 _COEXIST_PACING,
             )
     except ImportError:
@@ -574,7 +574,7 @@ def install():
                 tl_cls.simulate = _make_watchdog_simulate(orig_sim)
         else:
             logger.info(
-                "[SimTurbo] 检测到外部时间轴疏通器 ({})，timeline_guard 自动进入无冲突让权模式。",
+                "[SimTurbo] External timeline unclogger detected ({}); timeline_guard entering COEXIST mode.",
                 _COEXIST_WATCHDOG,
             )
     except ImportError:

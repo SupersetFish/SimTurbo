@@ -51,11 +51,10 @@ def build_ts4script(pkg_name, out_filename):
 def write_default_cfg():
     cfg_path = os.path.join(DIST_DIR, "SimTurbo_L1.cfg")
     content = (
-        "# SimTurbo v1.0.0 (C++23 Native) Configuration\n"
-        "# 默认开启全部纯通用原生加速、自适应节拍器与确定性死锁卫士。\n"
-        "# 若同时安装了 SFU v3 或 Timeline Unclogger，对应模块会自动软检测让权零冲突。\n"
-        "# 游戏内按 Ctrl+Shift+C 输入 simturbo.status / simturbo.diag 查看状态与坏 Mod 溯源；\n"
-        "# 输入 simturbo.l1 off 可随时无损热还原对比原版基线！\n\n"
+        "# SimTurbo v1.0.0 (C++23 + AVX2 Native) Configuration\n"
+        "# All native acceleration modules, adaptive pacing, and deterministic watchdog are enabled by default.\n"
+        "# Automatically yields (COEXIST) when SFU v3 or Simulation Timeline Unclogger is detected.\n"
+        "# In-game cheat console (Ctrl+Shift+C): simturbo.status | simturbo.diag | simturbo.l1 on|off\n\n"
         "[SimTurboL1]\n"
         "enabled = true\n"
         "autonomy_pruner = true\n"

@@ -109,8 +109,8 @@ class L1Config(object):
         cp["SimTurboL1"] = sec_data
         try:
             with open(self.cfg_path, "w", encoding="utf-8") as f:
-                f.write("# SimTurbo v1.0.0 (C++23 Native) Configuration\n")
-                f.write("# 游戏内控制台可随时热切换: simturbo.l1 on / simturbo.l1 off / simturbo.status\n\n")
+                f.write("# SimTurbo v1.0.0 (C++23 + AVX2 Native) Configuration\n")
+                f.write("# Runtime console commands: simturbo.status | simturbo.diag | simturbo.l1 on|off\n\n")
                 cp.write(f)
             return True
         except Exception:
