@@ -23,8 +23,8 @@
 相較於僅調整排程時間片或依逾時強制移除元素的傳統腳本修復，SimTurbo 直接針對模擬延遲的計算根源進行底層最佳化：降低大型地段的演算法複雜度、消除每分鐘數百萬次 Python 直譯器堆疊幀與暫時物件配置，並整合硬體單調時鐘閉環自適應節拍器與支援肇事模組溯源的確定性死鎖衛士。
 
 - **零二進位檔案修改**：不更動 `Game/Bin` 目錄下任何官方執行檔或動態連結庫。
-- **雲端公開建置與防竄改簽章**：Release 二進位檔由 GitHub Actions 官方環境直接自公開原始碼自動編譯，並附帶 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) 密碼學證明。
-- **嚴格語意等價**：通過 75 項 EA `v1.130` 位元組碼契約驗證與 18 組等價性／零參考計數洩漏測試，不縮減任何遊戲機制。
+- **雲端公開建置與防竄改簽章**：Release 二進位檔採用 `/MT` 靜態連結（免額外安裝 VC++ 執行階段庫），由 GitHub Actions 官方環境直接自公開原始碼自動編譯，並附帶 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) 密碼學證明。
+- **嚴格語意等價**：通過 75 項 EA `v1.130` 位元組碼契約驗證與 19 組等價性／稽核回歸／零參考計數洩漏測試，不縮減任何遊戲機制。
 - **全語言版本相容**：僅運作於引擎內部符號層（無 STBL 字串覆蓋），原生支援《模擬市民 4》全部 18 種官方語言版本；遊戲內主控台輸出自動適配繁體中文、简体中文、English、日本語與한국어。
 - **執行期無損熱切換**：隨時可透過 `simturbo.l1 off` / `simturbo.l1 on` 在原生加速與 EA 原版實作間無損切換比對。
 
@@ -53,7 +53,7 @@
 ```mermaid
 flowchart TB
     Game["The Sims 4 (CPython 3.7.0 x64 模擬主迴圈)"] --> Bridge["simturbo_l1 橋接層與異常熔斷器"]
-    Bridge --> Native["simturbo_native_x64.pyd (10 個 C++23 命名模組 / AVX2 / 45 項匯出)"]
+    Bridge --> Native["simturbo_native_x64.pyd (10 個 C++23 命名模組 / AVX2 / 48 項匯出)"]
     Bridge --> Coexist["雙向軟偵測共存層 (SFU v3 / Unclogger)"]
 
     subgraph NativeCore["C++23 + AVX2 原生執行期"]
@@ -104,9 +104,9 @@ flowchart TB
 | **科珀代爾高中（3,642 物件，54 分鐘）** | 嚴重凍結密度（`>= 500 ms`） | `0.158%`（122 幀） | **`0.018%`**（10 / 54,207 幀） | **密度下降 18×** |
 | **住宅地段（26 分鐘，20,775 活躍幀）** | 全程／1 倍速 `Zone.update` 均耗時 | — | **`6.11 ms` / `2.98 ms`**（`P50 < 2 ms`） | **`>= 33 ms` 幀僅 3.1%** |
 
-### B. 19 項可重現 CPython 3.7.0 微基準測試（`v1.0.0`）
+### B. 19 項可重現 CPython 3.7.0 微基準測試（`v1.0.1`）
 
-| 基準項 | 負載（語意等價驗證通過） | 基線耗時 | SimTurbo `v1.0.0` | 加速倍率 |
+| 基準項 | 負載（語意等價驗證通過） | 基線耗時 | SimTurbo `v1.0.1` | 加速倍率 |
 | :--- | :--- | ---: | ---: | :---: |
 | **Bench A** | `configparser.read` 重複讀取（×1,500） | `669.8 ms` | **`7.7 ms`** | **87.2×** |
 | **Bench B** | `@cached_test` 描述器分派（×60k） | `31.7 ms` | **`15.0 ms`** | **2.11×** |
@@ -132,7 +132,7 @@ flowchart TB
 
 ## 安裝與使用
 
-1. 自 [Releases 頁面](https://github.com/SupersetFish/SimTurbo/releases/latest) 下載 `SimTurbo_v1.0.0.zip`（需 Windows 10/11 64 位元與支援 AVX2 之處理器）。
+1. 自 [Releases 頁面](https://github.com/SupersetFish/SimTurbo/releases/latest) 下載 `SimTurbo_v1.0.1.zip`（需 Windows 10/11 64 位元，採 `/MT` 靜態連結；舊款無 AVX2 處理器將自動安全回退至純 Python 加速層）。
 2. 解壓縮至 `文件\Electronic Arts\The Sims 4\Mods\`，確保 `.ts4script` 與 `.pyd` 位於 `Mods` 下**最多一層子資料夾內**（`Mods\SimTurbo\`）。
 3. 刪除 `文件\Electronic Arts\The Sims 4\localthumbcache.package`，啟動遊戲並確認已開啟自訂內容與腳本模組。
 4. 按 `Ctrl + Shift + C` 開啟主控台，常用指令：`simturbo.status`、`simturbo.diag`、`simturbo.l1 off|on`、`simturbo.mod <模組> on|off`、`simturbo.topk <1-12>`。

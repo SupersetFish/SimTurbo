@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-SimTurbo v1.0.0 原创时间轴引擎（全自研 C++23 闭环自适应节拍器 + 确定性死锁卫士 + 智能软检测共存）
+SimTurbo v1.0.1 原创时间轴引擎（全自研 C++23 闭环自适应节拍器 + 确定性死锁卫士 + 智能软检测共存）
 
 核心设计原则（100% 原创技术路线，绝不抄袭社区 Mod）：
   1. pacing_controller（NativePacingController）：
@@ -21,34 +21,39 @@ SimTurbo v1.0.0 原创时间轴引擎（全自研 C++23 闭环自适应节拍器
      - 若检测到玩家同时安装了 Simulation Timeline Unclogger，
        timeline_guard 自动优雅让权为 COEXIST(Unclogger)，绝不冲突。
 """
+import functools
 import sys
 import time
 
 import sims4.log
 
 from simturbo_l1.config import CONFIG
-from simturbo_l1.native_bridge import get_native
+from simturbo_l1.native_bridge import get_loaded_native, get_native
 
 logger = sims4.log.Logger("SimTurbo.Timeline", default_owner="SimTurbo")
 
 _INSTALLED = False
 _TIME_SERVICE_CLS = None
 _ORIG_TIME_UPDATE = None
+_OUR_TIME_UPDATE = None
 _TIMELINE_CLS = None
 _ORIG_TIMELINE_SIMULATE = None
+_OUR_TIMELINE_SIMULATE = None
 _SIM_CLS = None
 _ORIG_PUSH_SA = None
 _SOURCE_PIE_MENU = None
 
 _COEXIST_PACING = None    # None | "SFU" | "EXTERNAL"
 _COEXIST_WATCHDOG = None  # None | "Unclogger" | "EXTERNAL"
-_LAST_PACING_TL_ID = 0
-_LAST_WD_TL_ID = 0
+_SEEN_PACING_TL_IDS = set()
+_SEEN_WD_TL_IDS = set()
 
 # 纯 Python 兜底状态（仅在 native_l2 被用户手动关闭时启用）
 _PY_EWMA_MS = 8.0
 _PY_UNFINISHED_STREAK = 0
 _PY_BURST_UNTIL = 0.0
+_PY_PENDING_BURST_MS = 0.0
+_PY_IS_PAUSED = False
 _PY_PACING_TOTAL = 0
 _PY_PACING_UNFINISHED = 0
 _PY_PACING_BURST = 0
@@ -96,12 +101,16 @@ def detect_external_scheduler(time_service_cls=None, modules_map=None):
     cls = _TIME_SERVICE_CLS if time_service_cls is None else time_service_cls
     if cls is not None:
         upd = getattr(cls, "update", None)
-        if upd is not None and not getattr(upd, "_simturbo_timeline_owned", False):
-            mod = str(getattr(upd, "__module__", "") or "").lower()
-            if mod and mod != "time_service" and not mod.startswith("simturbo_"):
-                if any(h in mod for h in _EXTERNAL_SCHEDULER_MOD_HINTS):
-                    return "SFU"
-                return "EXTERNAL"
+        if upd is not None and upd is not _OUR_TIME_UPDATE and upd is not _ORIG_TIME_UPDATE:
+            if not (_OUR_TIME_UPDATE is None and getattr(upd, "_simturbo_timeline_owned", False)):
+                mod = str(getattr(upd, "__module__", "") or "").lower()
+                if mod and mod != "time_service" and not mod.startswith("simturbo_"):
+                    if any(h in mod for h in _EXTERNAL_SCHEDULER_MOD_HINTS):
+                        return "SFU"
+                    return "EXTERNAL"
+                if _OUR_TIME_UPDATE is not None:
+                    # 即使后加载 Mod 使用了 @functools.wraps 拷贝了 __module__ 和自定义属性，函数身份不同亦立即识破让权
+                    return "EXTERNAL"
     return None
 
 
@@ -120,12 +129,15 @@ def detect_external_unclogger(timeline_cls=None, modules_map=None):
     cls = _TIMELINE_CLS if timeline_cls is None else timeline_cls
     if cls is not None:
         sim_fn = getattr(cls, "simulate", None)
-        if sim_fn is not None and not getattr(sim_fn, "_simturbo_timeline_owned", False):
-            mod = str(getattr(sim_fn, "__module__", "") or "").lower()
-            if mod and mod != "scheduling" and not mod.startswith("simturbo_"):
-                if any(h in mod for h in _EXTERNAL_UNCLOGGER_MOD_HINTS):
-                    return "Unclogger"
-                return "EXTERNAL"
+        if sim_fn is not None and sim_fn is not _OUR_TIMELINE_SIMULATE and sim_fn is not _ORIG_TIMELINE_SIMULATE:
+            if not (_OUR_TIMELINE_SIMULATE is None and getattr(sim_fn, "_simturbo_timeline_owned", False)):
+                mod = str(getattr(sim_fn, "__module__", "") or "").lower()
+                if mod and mod != "scheduling" and not mod.startswith("simturbo_"):
+                    if any(h in mod for h in _EXTERNAL_UNCLOGGER_MOD_HINTS):
+                        return "Unclogger"
+                    return "EXTERNAL"
+                if _OUR_TIMELINE_SIMULATE is not None:
+                    return "EXTERNAL"
     return None
 
 
@@ -149,27 +161,42 @@ def _now_ms(native_mod):
 
 
 def notify_player_burst(duration_ms=1500.0):
-    """通知节拍控制器开启玩家主动指令 VIP 爆发窗。"""
-    global _PY_BURST_UNTIL
+    """通知节拍控制器开启玩家主动指令 VIP 爆发窗（暂停期间将延后至恢复播放首帧生效）。"""
+    global _PY_BURST_UNTIL, _PY_PENDING_BURST_MS
     native_mod = get_native()
     if native_mod is not None and hasattr(native_mod, "pacing_notify_player_burst"):
         native_mod.pacing_notify_player_burst(float(duration_ms))
         return
+    clamped = max(200.0, min(4000.0, float(duration_ms)))
+    if _PY_IS_PAUSED:
+        if clamped > _PY_PENDING_BURST_MS:
+            _PY_PENDING_BURST_MS = clamped
+        return
     now = time.monotonic() * 1000.0
-    until = now + max(200.0, min(4000.0, float(duration_ms)))
+    until = now + clamped
     if until > _PY_BURST_UNTIL:
         _PY_BURST_UNTIL = until
 
 
 def _py_compute_budget(clock_speed, heap_size, base_ms=33.0):
     global _PY_PACING_BURST, _PY_PACING_PULSE, _PY_PACING_LAST_BUDGET
+    global _PY_IS_PAUSED, _PY_PENDING_BURST_MS, _PY_BURST_UNTIL
     safe_base = base_ms if (base_ms and base_ms > 4.0) else 33.0
     if clock_speed <= 0:
+        _PY_IS_PAUSED = True
         b = max(16.0, min(33.0, safe_base))
         _PY_PACING_LAST_BUDGET = b
         return b
 
     now = time.monotonic() * 1000.0
+    if _PY_IS_PAUSED:
+        _PY_IS_PAUSED = False
+        if _PY_PENDING_BURST_MS > 0.0:
+            until = now + _PY_PENDING_BURST_MS
+            if until > _PY_BURST_UNTIL:
+                _PY_BURST_UNTIL = until
+            _PY_PENDING_BURST_MS = 0.0
+
     if clock_speed == 2:
         min_ms, nom_ms, max_ms = 18.0, 28.0, 38.0
     elif clock_speed == 3:
@@ -187,7 +214,7 @@ def _py_compute_budget(clock_speed, heap_size, base_ms=33.0):
         b = max(34.0, min(52.0, b))
     elif _PY_UNFINISHED_STREAK >= 6 and (_PY_UNFINISHED_STREAK % 6) == 0:
         _PY_PACING_PULSE += 1
-        b = 44.0 if clock_speed >= 3 else 32.0
+        b = min(max_ms + 6.0, 60.0)
     else:
         b = nom_ms
         if heap_size > 160:
@@ -202,9 +229,13 @@ def _py_compute_budget(clock_speed, heap_size, base_ms=33.0):
     return b
 
 
-def _py_record_tick(elapsed_ms, finished):
+def _py_record_tick(elapsed_ms, finished, clock_speed=1):
     global _PY_EWMA_MS, _PY_UNFINISHED_STREAK, _PY_PACING_TOTAL, _PY_PACING_UNFINISHED
-    global _PY_PACING_LAST_MS, _PY_PACING_PEAK_MS
+    global _PY_PACING_LAST_MS, _PY_PACING_PEAK_MS, _PY_IS_PAUSED
+    if clock_speed <= 0:
+        _PY_IS_PAUSED = True
+        return
+    _PY_IS_PAUSED = False
     ms = max(0.0, min(5000.0, float(elapsed_ms)))
     _PY_PACING_TOTAL += 1
     _PY_PACING_LAST_MS = ms
@@ -226,12 +257,13 @@ def _py_watchdog_eval(tl_id, finished, head_id, sim_now_ticks, elapsed_ms):
     if finished or head_id == 0:
         _PY_WD_SLOTS[tl_id] = [0, sim_now_ticks, 0, 0.0]
         return 0, 0, 0.0
+    safe_ms = max(0.0, min(float(elapsed_ms), 1000.0))
     slot = _PY_WD_SLOTS.get(tl_id)
     if slot is not None and slot[0] == head_id and slot[1] == sim_now_ticks:
         slot[2] += 1
-        slot[3] += max(0.0, float(elapsed_ms))
+        slot[3] += safe_ms
     else:
-        slot = [head_id, sim_now_ticks, 1, max(0.0, float(elapsed_ms))]
+        slot = [head_id, sim_now_ticks, 1, safe_ms]
         _PY_WD_SLOTS[tl_id] = slot
     st_ticks, st_ms = slot[2], slot[3]
     if st_ticks >= 40:
@@ -315,17 +347,26 @@ def _extract_sim_now_ticks(timeline):
 
 
 def _make_pacing_update(orig_update, services_mod, ts_logger):
+    @functools.wraps(orig_update)
     def _simturbo_time_service_update(self, time_slice=True):
-        global _LAST_PACING_TL_ID
-        sim_tl = getattr(self, "sim_timeline", None)
-        tl_id = id(sim_tl) if sim_tl is not None else 0
-        if tl_id and tl_id != _LAST_PACING_TL_ID:
-            _LAST_PACING_TL_ID = tl_id
-            refresh_coexist_state()
-
-        if _COEXIST_PACING is not None or not CONFIG.is_active("pacing_controller") or not time_slice or sim_tl is None:
+        if not CONFIG.is_active("pacing_controller") or not time_slice:
             return orig_update(self, time_slice=time_slice)
 
+        sim_tl = getattr(self, "sim_timeline", None)
+        if sim_tl is None:
+            return orig_update(self, time_slice=time_slice)
+
+        tl_id = id(sim_tl)
+        if tl_id not in _SEEN_PACING_TL_IDS:
+            if len(_SEEN_PACING_TL_IDS) >= 32:
+                _SEEN_PACING_TL_IDS.clear()
+            _SEEN_PACING_TL_IDS.add(tl_id)
+            refresh_coexist_state()
+
+        if _COEXIST_PACING is not None:
+            return orig_update(self, time_slice=time_slice)
+
+        # 仅在进入 simulate 之前捕获预算计算异常；一旦开始 simulate 绝不再重跑 orig_update
         try:
             native_mod = get_native()
             clock_svc = services_mod.game_clock_service()
@@ -338,43 +379,51 @@ def _make_pacing_update(orig_update, services_mod, ts_logger):
                 budget_ms = native_mod.pacing_compute_budget(clock_speed, heap_len, base_ms)
             else:
                 budget_ms = _py_compute_budget(clock_speed, heap_len, base_ms)
-
             t0 = _now_ms(native_mod)
-            result = sim_tl.simulate(sim_now, max_time_ms=budget_ms)
-            elapsed_ms = _now_ms(native_mod) - t0
-
-            if native_mod is not None and hasattr(native_mod, "pacing_record_tick"):
-                native_mod.pacing_record_tick(elapsed_ms, 1 if result else 0)
-            else:
-                _py_record_tick(elapsed_ms, bool(result))
-
-            if not result and ts_logger is not None and sim_tl.heap:
-                ts_logger.debug("Did not finish processing Sim Timeline. Current element: {}", sim_tl.heap[0])
-
-            wall_res = self.wall_clock_timeline.simulate(services_mod.server_clock_service().now())
-            if not wall_res and ts_logger is not None and self.wall_clock_timeline.heap:
-                ts_logger.error(
-                    "Too many iterations processing wall-clock Timeline. Likely culprit: {}",
-                    self.wall_clock_timeline.heap[0],
-                )
-            return None
         except Exception:
             CONFIG.record_error("pacing_controller")
             return orig_update(self, time_slice=time_slice)
+
+        result = sim_tl.simulate(sim_now, max_time_ms=budget_ms)
+
+        try:
+            elapsed_ms = _now_ms(native_mod) - t0
+            if native_mod is not None and hasattr(native_mod, "pacing_record_tick"):
+                native_mod.pacing_record_tick(elapsed_ms, 1 if result else 0, clock_speed)
+            else:
+                _py_record_tick(elapsed_ms, bool(result), clock_speed)
+        except Exception:
+            CONFIG.record_error("pacing_controller")
+
+        if not result and ts_logger is not None and sim_tl.heap:
+            ts_logger.debug("Did not finish processing Sim Timeline. Current element: {}", sim_tl.heap[0])
+
+        wall_res = self.wall_clock_timeline.simulate(services_mod.server_clock_service().now())
+        if not wall_res and ts_logger is not None and self.wall_clock_timeline.heap:
+            ts_logger.error(
+                "Too many iterations processing wall-clock Timeline. Likely culprit: {}",
+                self.wall_clock_timeline.heap[0],
+            )
+        return None
 
     _simturbo_time_service_update._simturbo_timeline_owned = True
     return _simturbo_time_service_update
 
 
 def _make_watchdog_simulate(orig_simulate):
+    @functools.wraps(orig_simulate)
     def _simturbo_timeline_simulate(self, until, *args, **kwargs):
-        global _LAST_WD_TL_ID
+        if not CONFIG.is_active("timeline_guard"):
+            return orig_simulate(self, until, *args, **kwargs)
+
         tl_id = id(self)
-        if tl_id != _LAST_WD_TL_ID:
-            _LAST_WD_TL_ID = tl_id
+        if tl_id not in _SEEN_WD_TL_IDS:
+            if len(_SEEN_WD_TL_IDS) >= 32:
+                _SEEN_WD_TL_IDS.clear()
+            _SEEN_WD_TL_IDS.add(tl_id)
             refresh_coexist_state()
 
-        if _COEXIST_WATCHDOG is not None or not CONFIG.is_active("timeline_guard"):
+        if _COEXIST_WATCHDOG is not None:
             return orig_simulate(self, until, *args, **kwargs)
 
         native_mod = get_native()
@@ -383,7 +432,6 @@ def _make_watchdog_simulate(orig_simulate):
         elapsed_ms = _now_ms(native_mod) - t0
 
         try:
-            tl_id = id(self)
             now_ticks = _extract_sim_now_ticks(self)
             head = None
             head_id = 0
@@ -438,14 +486,16 @@ def _make_watchdog_simulate(orig_simulate):
 
 
 def _make_push_sa_burst_hook(orig_push_sa, source_pie_menu):
-    def _simturbo_push_super_affordance(self, super_affordance, target, context, **kwargs):
+    @functools.wraps(orig_push_sa)
+    def _simturbo_push_super_affordance(self, *args, **kwargs):
         try:
-            if _COEXIST_PACING is None and CONFIG.is_active("pacing_controller") and context is not None:
-                if getattr(context, "source", None) == source_pie_menu and getattr(self, "is_selectable", False):
+            if _COEXIST_PACING is None and CONFIG.is_active("pacing_controller"):
+                context = args[2] if len(args) >= 3 else kwargs.get("context")
+                if context is not None and getattr(context, "source", None) == source_pie_menu and getattr(self, "is_selectable", False):
                     notify_player_burst(1500.0)
         except Exception:
             pass
-        return orig_push_sa(self, super_affordance, target, context, **kwargs)
+        return orig_push_sa(self, *args, **kwargs)
 
     _simturbo_push_super_affordance._simturbo_timeline_owned = True
     return _simturbo_push_super_affordance
@@ -483,20 +533,25 @@ def get_watchdog_diagnostics():
 
 
 def reset_state():
-    """重置节拍器与死锁卫士统计与追踪状态。"""
+    """重置节拍器与死锁卫士统计与追踪状态（无视总开关直接清理已加载原生模块）。"""
     global _PY_EWMA_MS, _PY_UNFINISHED_STREAK, _PY_BURST_UNTIL
+    global _PY_PENDING_BURST_MS, _PY_IS_PAUSED
     global _PY_PACING_TOTAL, _PY_PACING_UNFINISHED, _PY_PACING_BURST, _PY_PACING_PULSE
     global _PY_PACING_LAST_MS, _PY_PACING_LAST_BUDGET, _PY_PACING_PEAK_MS
     global _PY_WD_EVALS, _PY_WD_TOTAL, _PY_WD_LIVELOCK, _PY_WD_STALL
-    native_mod = get_native()
+    native_mod = get_loaded_native()
     if native_mod is not None:
         if hasattr(native_mod, "pacing_reset"):
             native_mod.pacing_reset()
         if hasattr(native_mod, "watchdog_reset"):
             native_mod.watchdog_reset()
+    _SEEN_PACING_TL_IDS.clear()
+    _SEEN_WD_TL_IDS.clear()
     _PY_EWMA_MS = 8.0
     _PY_UNFINISHED_STREAK = 0
     _PY_BURST_UNTIL = 0.0
+    _PY_PENDING_BURST_MS = 0.0
+    _PY_IS_PAUSED = False
     _PY_PACING_TOTAL = 0
     _PY_PACING_UNFINISHED = 0
     _PY_PACING_BURST = 0
@@ -513,8 +568,8 @@ def reset_state():
 
 
 def install():
-    global _INSTALLED, _TIME_SERVICE_CLS, _ORIG_TIME_UPDATE
-    global _TIMELINE_CLS, _ORIG_TIMELINE_SIMULATE
+    global _INSTALLED, _TIME_SERVICE_CLS, _ORIG_TIME_UPDATE, _OUR_TIME_UPDATE
+    global _TIMELINE_CLS, _ORIG_TIMELINE_SIMULATE, _OUR_TIMELINE_SIMULATE
     global _SIM_CLS, _ORIG_PUSH_SA, _SOURCE_PIE_MENU
     global _COEXIST_PACING, _COEXIST_WATCHDOG
     if _INSTALLED:
@@ -533,7 +588,9 @@ def install():
             if not getattr(orig_upd, "_simturbo_timeline_owned", False):
                 _ORIG_TIME_UPDATE = orig_upd
                 ts_logger = getattr(time_service, "logger", None)
-                ts_cls.update = _make_pacing_update(orig_upd, services, ts_logger)
+                wrapped_upd = _make_pacing_update(orig_upd, services, ts_logger)
+                _OUR_TIME_UPDATE = wrapped_upd
+                ts_cls.update = wrapped_upd
         else:
             logger.info(
                 "[SimTurbo] External timeline scheduler detected ({}); pacing_controller entering COEXIST mode.",
@@ -571,7 +628,9 @@ def install():
             orig_sim = tl_cls.simulate
             if not getattr(orig_sim, "_simturbo_timeline_owned", False):
                 _ORIG_TIMELINE_SIMULATE = orig_sim
-                tl_cls.simulate = _make_watchdog_simulate(orig_sim)
+                wrapped_sim = _make_watchdog_simulate(orig_sim)
+                _OUR_TIMELINE_SIMULATE = wrapped_sim
+                tl_cls.simulate = wrapped_sim
         else:
             logger.info(
                 "[SimTurbo] External timeline unclogger detected ({}); timeline_guard entering COEXIST mode.",
@@ -582,4 +641,23 @@ def install():
     except Exception:
         CONFIG.record_error("timeline_guard")
         logger.exception("[SimTurbo] timeline_guard install failed.")
+
+    # 4. 切图卸载时自动清理节拍器与死锁卫士残留槽位
+    try:
+        import zone
+        orig_on_remove = getattr(zone.Zone, "on_remove", None)
+        if orig_on_remove is not None and not getattr(orig_on_remove, "_simturbo_timeline_zone_clean", False):
+            @functools.wraps(orig_on_remove)
+            def _wrapped_zone_on_remove(self, *args, **kwargs):
+                try:
+                    reset_state()
+                except Exception:
+                    pass
+                return orig_on_remove(self, *args, **kwargs)
+            _wrapped_zone_on_remove._simturbo_timeline_zone_clean = True
+            zone.Zone.on_remove = _wrapped_zone_on_remove
+    except ImportError:
+        pass
+    except Exception:
+        pass
 

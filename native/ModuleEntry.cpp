@@ -1,5 +1,9 @@
+#include <intrin.h>
+
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <new>
 #include <span>
 #include <thread>
 #include <vector>
@@ -18,32 +22,84 @@ import BBXY.SimTurbo.TimelineEngine;
 namespace BBXY::SimTurbo
 {
 /**
- * @brief 从 Python array/bytes/memoryview 或 list 安全读取 double 数组（优先零拷贝缓冲协议）。
+ * @brief 纯 SSE2 运行时检测当前 CPU 与操作系统是否完整支持 AVX2 + OSXSAVE(YMM)。
+ * @note 本文件不启用 /arch:AVX2，确保不支持 AVX2 的旧 CPU 在模块导入时安全返回 RuntimeError 并回退至纯 Python 引擎，绝不触发 SIGILL 崩溃。
+ * @returns 完整支持 AVX2 返回 true。
+ */
+[[nodiscard]] inline auto HasRuntimeAvx2Support() noexcept -> bool
+{
+    int cpuInfo[4] {};
+    __cpuid(cpuInfo, 0);
+    if (cpuInfo[0] < 7)
+        return false;
+
+    __cpuid(cpuInfo, 1);
+    const auto hasOsxsave { (cpuInfo[2] & (1 << 27)) != 0 };
+    const auto hasAvx { (cpuInfo[2] & (1 << 28)) != 0 };
+    if (!hasOsxsave || !hasAvx)
+        return false;
+
+    const auto xcr0 { _xgetbv(0) };
+    if ((xcr0 & 0x6ULL) != 0x6ULL)
+        return false;
+
+    __cpuidex(cpuInfo, 7, 0);
+    return (cpuInfo[1] & (1 << 5)) != 0;
+}
+
+/**
+ * @brief 检查 PEP 3118 缓冲格式字符串是否与期望单字符标量格式匹配（兼容 @/=/< 原生字节序前缀）。
+ */
+[[nodiscard]] inline auto IsScalarBufferFormat(RawPtr<const char> fmt, char expected) noexcept -> bool
+{
+    if (fmt == nullptr)
+        return false;
+    if (fmt[0] == '@' || fmt[0] == '=' || fmt[0] == '<')
+        ++fmt;
+    return fmt[0] == expected && fmt[1] == '\0';
+}
+
+/**
+ * @brief 从 Python array('d')/memoryview 或 list 安全读取 double 数组（优先零拷贝缓冲协议，严格校验格式与对齐）。
  * @param pyObj 输入 Python 对象。
  * @param guard 若命中缓冲协议则由调用方持有的守卫。
  * @param fallback 若为 Python list 则填充的后备向量。
  * @param outSpan 输出只读 span 视图。
- * @returns 成功返回 true。
+ * @returns 成功返回 true；失败已设 Python 异常。
  */
 [[nodiscard]] inline auto ExtractDoubleSpan(
     PyObjectPtr pyObj,
     PyBufferGuard& guard,
     std::vector<double>& fallback,
     std::span<const double>& outSpan
-) noexcept -> bool
+) -> bool
 {
-    if (guard.Acquire(pyObj))
+    if (guard.Acquire(pyObj, pyBufFormat))
     {
         const auto& v { guard.View() };
-        if ((v.len % static_cast<PySsize>(sizeof(double))) == 0)
+        const auto aligned {
+            v.buf != nullptr && (reinterpret_cast<std::uintptr_t>(v.buf) % alignof(double)) == 0
+        };
+        if (aligned
+            && v.itemSize == static_cast<PySsize>(sizeof(double))
+            && (v.len % static_cast<PySsize>(sizeof(double))) == 0
+            && IsScalarBufferFormat(v.format, 'd'))
         {
             const auto count { static_cast<std::size_t>(v.len) / sizeof(double) };
             outSpan = { static_cast<RawPtr<const double>>(v.buf), count };
             return true;
         }
+        guard.Release();
+        PyErr_SetString(PyExc_TypeError, "Expected contiguous float64 buffer ('d') or list of floats.");
+        return false;
     }
     PyErr_Clear();
 
+    if (pyObj == nullptr || PyType_IsSubtype(pyObj->obType, &PyList_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "Expected float64 buffer ('d') or list of floats.");
+        return false;
+    }
     const auto n { PyList_Size(pyObj) };
     if (n < 0)
         return false;
@@ -65,23 +121,37 @@ namespace BBXY::SimTurbo
  * @param guard 缓冲协议守卫。
  * @param fallback 后备向量。
  * @param outSpan 输出只读 span。
- * @returns 成功返回 true。
+ * @returns 成功返回 true；失败已设 Python 异常。
  */
 [[nodiscard]] inline auto ExtractByteSpan(
     PyObjectPtr pyObj,
     PyBufferGuard& guard,
     std::vector<std::uint8_t>& fallback,
     std::span<const std::uint8_t>& outSpan
-) noexcept -> bool
+) -> bool
 {
-    if (guard.Acquire(pyObj))
+    if (guard.Acquire(pyObj, pyBufFormat))
     {
         const auto& v { guard.View() };
-        outSpan = { static_cast<RawPtr<const std::uint8_t>>(v.buf), static_cast<std::size_t>(v.len) };
-        return true;
+        const auto validFmt {
+            v.format == nullptr || IsScalarBufferFormat(v.format, 'B') || IsScalarBufferFormat(v.format, 'b')
+        };
+        if (v.buf != nullptr && v.itemSize == 1 && validFmt)
+        {
+            outSpan = { static_cast<RawPtr<const std::uint8_t>>(v.buf), static_cast<std::size_t>(v.len) };
+            return true;
+        }
+        guard.Release();
+        PyErr_SetString(PyExc_TypeError, "Expected contiguous byte buffer ('B'/'b') or list of ints.");
+        return false;
     }
     PyErr_Clear();
 
+    if (pyObj == nullptr || PyType_IsSubtype(pyObj->obType, &PyList_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "Expected byte buffer or list of ints.");
+        return false;
+    }
     const auto n { PyList_Size(pyObj) };
     if (n < 0)
         return false;
@@ -98,42 +168,60 @@ namespace BBXY::SimTurbo
 }
 
 /**
- * @brief 从 Python array('Q') 或 list 提取 uint64 数组。
+ * @brief 从 Python array('Q') 或 list 提取 uint64 数组（完整支持 64 位无符号全范围 ID）。
  * @param pyObj 输入 Python 对象。
  * @param guard 缓冲协议守卫。
  * @param fallback 后备向量。
  * @param outSpan 输出只读 span。
- * @returns 成功返回 true。
+ * @returns 成功返回 true；失败已设 Python 异常。
  */
 [[nodiscard]] inline auto ExtractUint64Span(
     PyObjectPtr pyObj,
     PyBufferGuard& guard,
     std::vector<std::uint64_t>& fallback,
     std::span<const std::uint64_t>& outSpan
-) noexcept -> bool
+) -> bool
 {
-    if (guard.Acquire(pyObj))
+    if (guard.Acquire(pyObj, pyBufFormat))
     {
         const auto& v { guard.View() };
-        if ((v.len % static_cast<PySsize>(sizeof(std::uint64_t))) == 0)
+        const auto aligned {
+            v.buf != nullptr && (reinterpret_cast<std::uintptr_t>(v.buf) % alignof(std::uint64_t)) == 0
+        };
+        const auto validFmt { IsScalarBufferFormat(v.format, 'Q') || IsScalarBufferFormat(v.format, 'q') };
+        if (aligned
+            && v.itemSize == static_cast<PySsize>(sizeof(std::uint64_t))
+            && (v.len % static_cast<PySsize>(sizeof(std::uint64_t))) == 0
+            && validFmt)
         {
             const auto count { static_cast<std::size_t>(v.len) / sizeof(std::uint64_t) };
             outSpan = { static_cast<RawPtr<const std::uint64_t>>(v.buf), count };
             return true;
         }
+        guard.Release();
+        PyErr_SetString(PyExc_TypeError, "Expected contiguous uint64 buffer ('Q'/'q') or list of ints.");
+        return false;
     }
     PyErr_Clear();
 
+    if (pyObj == nullptr || PyType_IsSubtype(pyObj->obType, &PyList_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "Expected uint64 buffer ('Q') or list of ints.");
+        return false;
+    }
     const auto n { PyList_Size(pyObj) };
     if (n < 0)
         return false;
     fallback.resize(static_cast<std::size_t>(n));
     for (PySsize i {}; i < n; ++i)
     {
-        const auto val { PyLong_AsLongLong(PyList_GetItem(pyObj, i)) };
-        if (val == -1 && PyErr_Occurred() != nullptr)
+        std::uint64_t val {};
+        if (!TryExtractUint64(PyList_GetItem(pyObj, i), val))
+        {
+            PyErr_SetString(PyExc_TypeError, "Expected integer element in uint64 list.");
             return false;
-        fallback[static_cast<std::size_t>(i)] = static_cast<std::uint64_t>(val);
+        }
+        fallback[static_cast<std::size_t>(i)] = val;
     }
     outSpan = fallback;
     return true;
@@ -146,7 +234,7 @@ namespace BBXY::SimTurbo
 [[nodiscard]] auto PyGetBuildInfo(PyObjectPtr, PyObjectPtr) noexcept -> PyObjectPtr
 {
     const auto hw { static_cast<long long>(std::thread::hardware_concurrency()) };
-    return Py_BuildValue("(ssL)", "1.0.0", "BBXY-C++23/AVX2/GIL-Free/SoA/AStar/Graph/Eval/Curve/AOP/Pacing/Watchdog", hw);
+    return Py_BuildValue("(ssL)", "1.0.1", "BBXY-C++23/AVX2/GIL-Free/SoA/AStar/Graph/Eval/Curve/AOP/Pacing/Watchdog", hw);
 }
 
 /**
@@ -156,79 +244,96 @@ namespace BBXY::SimTurbo
  */
 [[nodiscard]] auto PyFilterBroadcasterBatch(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
-    PyObjectPtr objXObj {};
-    PyObjectPtr objZObj {};
-    PyObjectPtr objSimObj {};
-    PyObjectPtr bcXObj {};
-    PyObjectPtr bcZObj {};
-    PyObjectPtr bcRadObj {};
-    PyObjectPtr bcFlagsObj {};
-
-    if (PyArg_ParseTuple(args, "OOOOOOO", &objXObj, &objZObj, &objSimObj, &bcXObj, &bcZObj, &bcRadObj, &bcFlagsObj) == 0)
-        return nullptr;
-
-    PyBufferGuard gObjX {};
-    PyBufferGuard gObjZ {};
-    PyBufferGuard gObjSim {};
-    PyBufferGuard gBcX {};
-    PyBufferGuard gBcZ {};
-    PyBufferGuard gBcRad {};
-    PyBufferGuard gBcFlags {};
-
-    std::vector<double> fObjX {};
-    std::vector<double> fObjZ {};
-    std::vector<std::uint8_t> fObjSim {};
-    std::vector<double> fBcX {};
-    std::vector<double> fBcZ {};
-    std::vector<double> fBcRad {};
-    std::vector<std::uint8_t> fBcFlags {};
-
-    BroadcasterBatchView view {};
-    if (!ExtractDoubleSpan(objXObj, gObjX, fObjX, view.objX)
-        || !ExtractDoubleSpan(objZObj, gObjZ, fObjZ, view.objZ)
-        || !ExtractByteSpan(objSimObj, gObjSim, fObjSim, view.objIsSim)
-        || !ExtractDoubleSpan(bcXObj, gBcX, fBcX, view.bcX)
-        || !ExtractDoubleSpan(bcZObj, gBcZ, fBcZ, view.bcZ)
-        || !ExtractDoubleSpan(bcRadObj, gBcRad, fBcRad, view.bcRadSq)
-        || !ExtractByteSpan(bcFlagsObj, gBcFlags, fBcFlags, view.bcFlags))
+    try
     {
+        PyObjectPtr objXObj {};
+        PyObjectPtr objZObj {};
+        PyObjectPtr objSimObj {};
+        PyObjectPtr bcXObj {};
+        PyObjectPtr bcZObj {};
+        PyObjectPtr bcRadObj {};
+        PyObjectPtr bcFlagsObj {};
+
+        if (PyArg_ParseTuple(args, "OOOOOOO", &objXObj, &objZObj, &objSimObj, &bcXObj, &bcZObj, &bcRadObj, &bcFlagsObj) == 0)
+            return nullptr;
+
+        PyBufferGuard gObjX {};
+        PyBufferGuard gObjZ {};
+        PyBufferGuard gObjSim {};
+        PyBufferGuard gBcX {};
+        PyBufferGuard gBcZ {};
+        PyBufferGuard gBcRad {};
+        PyBufferGuard gBcFlags {};
+
+        std::vector<double> fObjX {};
+        std::vector<double> fObjZ {};
+        std::vector<std::uint8_t> fObjSim {};
+        std::vector<double> fBcX {};
+        std::vector<double> fBcZ {};
+        std::vector<double> fBcRad {};
+        std::vector<std::uint8_t> fBcFlags {};
+
+        BroadcasterBatchView view {};
+        if (!ExtractDoubleSpan(objXObj, gObjX, fObjX, view.objX)
+            || !ExtractDoubleSpan(objZObj, gObjZ, fObjZ, view.objZ)
+            || !ExtractByteSpan(objSimObj, gObjSim, fObjSim, view.objIsSim)
+            || !ExtractDoubleSpan(bcXObj, gBcX, fBcX, view.bcX)
+            || !ExtractDoubleSpan(bcZObj, gBcZ, fBcZ, view.bcZ)
+            || !ExtractDoubleSpan(bcRadObj, gBcRad, fBcRad, view.bcRadSq)
+            || !ExtractByteSpan(bcFlagsObj, gBcFlags, fBcFlags, view.bcFlags))
+        {
+            return nullptr;
+        }
+
+        if (view.objX.size() != view.objZ.size() || view.objX.size() != view.objIsSim.size()
+            || view.bcX.size() != view.bcZ.size() || view.bcX.size() != view.bcRadSq.size()
+            || view.bcX.size() != view.bcFlags.size())
+        {
+            PyErr_SetString(PyExc_ValueError, "Mismatched SoA array lengths in filter_broadcaster_batch.");
+            return nullptr;
+        }
+
+        BroadcasterFilterResult res {};
+        {
+            GilReleaseGuard gilFree {};
+            res = FilterBroadcasterBatch(view);
+        }
+
+        const auto hitCount { static_cast<PySsize>(res.hits.size()) };
+        auto hitObjs { PyRef::Adopt(PyList_New(hitCount)) };
+        auto hitBcs { PyRef::Adopt(PyList_New(hitCount)) };
+        if (!hitObjs || !hitBcs)
+            return nullptr;
+
+        for (PySsize i {}; i < hitCount; ++i)
+        {
+            const auto& pair { res.hits[static_cast<std::size_t>(i)] };
+            auto oVal { PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(pair.objIndex))) };
+            auto bVal { PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(pair.bcIndex))) };
+            if (!oVal || !bVal)
+                return nullptr;
+            PyList_SetItem(hitObjs.Get(), i, oVal.Release());
+            PyList_SetItem(hitBcs.Get(), i, bVal.Release());
+        }
+
+        auto skipVal { PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(res.skippedPairs))) };
+        auto outTuple { PyRef::Adopt(PyTuple_New(3)) };
+        if (!skipVal || !outTuple)
+            return nullptr;
+        PyTuple_SetItem(outTuple.Get(), 0, hitObjs.Release());
+        PyTuple_SetItem(outTuple.Get(), 1, hitBcs.Release());
+        PyTuple_SetItem(outTuple.Get(), 2, skipVal.Release());
+        return outTuple.Release();
+    }
+    catch (const std::bad_alloc&)
+    {
+        return PyErr_NoMemory();
+    }
+    catch (const std::exception& ex)
+    {
+        PyErr_SetString(PyExc_RuntimeError, ex.what());
         return nullptr;
     }
-
-    if (view.objX.size() != view.objZ.size() || view.objX.size() != view.objIsSim.size()
-        || view.bcX.size() != view.bcZ.size() || view.bcX.size() != view.bcRadSq.size()
-        || view.bcX.size() != view.bcFlags.size())
-    {
-        PyErr_SetString(PyExc_ValueError, "Mismatched SoA array lengths in filter_broadcaster_batch.");
-        return nullptr;
-    }
-
-    BroadcasterFilterResult res {};
-    {
-        GilReleaseGuard gilFree {};
-        res = FilterBroadcasterBatch(view);
-    }
-
-    const auto hitCount { static_cast<PySsize>(res.hits.size()) };
-    auto hitObjs { PyRef::Adopt(PyList_New(hitCount)) };
-    auto hitBcs { PyRef::Adopt(PyList_New(hitCount)) };
-    if (!hitObjs || !hitBcs)
-        return nullptr;
-
-    for (PySsize i {}; i < hitCount; ++i)
-    {
-        const auto& pair { res.hits[static_cast<std::size_t>(i)] };
-        PyList_SetItem(hitObjs.Get(), i, PyLong_FromLongLong(static_cast<long long>(pair.objIndex)));
-        PyList_SetItem(hitBcs.Get(), i, PyLong_FromLongLong(static_cast<long long>(pair.bcIndex)));
-    }
-
-    auto outTuple { PyRef::Adopt(PyTuple_New(3)) };
-    if (!outTuple)
-        return nullptr;
-    PyTuple_SetItem(outTuple.Get(), 0, hitObjs.Release());
-    PyTuple_SetItem(outTuple.Get(), 1, hitBcs.Release());
-    PyTuple_SetItem(outTuple.Get(), 2, PyLong_FromLongLong(static_cast<long long>(res.skippedPairs)));
-    return outTuple.Release();
 }
 
 /**
@@ -238,64 +343,82 @@ namespace BBXY::SimTurbo
  */
 [[nodiscard]] auto PyPruneTopKBuckets(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
-    PyObjectPtr bucketObj {};
-    PyObjectPtr objXObj {};
-    PyObjectPtr objZObj {};
-    double simX {};
-    double simZ {};
-    long long topKRaw {};
-
-    if (PyArg_ParseTuple(args, "OOOddL", &bucketObj, &objXObj, &objZObj, &simX, &simZ, &topKRaw) == 0)
-        return nullptr;
-
-    if (topKRaw <= 0)
+    try
     {
-        PyErr_SetString(PyExc_ValueError, "topK must be positive.");
+        PyObjectPtr bucketObj {};
+        PyObjectPtr objXObj {};
+        PyObjectPtr objZObj {};
+        double simX {};
+        double simZ {};
+        long long topKRaw {};
+
+        if (PyArg_ParseTuple(args, "OOOddL", &bucketObj, &objXObj, &objZObj, &simX, &simZ, &topKRaw) == 0)
+            return nullptr;
+
+        if (topKRaw <= 0)
+        {
+            PyErr_SetString(PyExc_ValueError, "topK must be positive.");
+            return nullptr;
+        }
+
+        PyBufferGuard gBuckets {};
+        PyBufferGuard gX {};
+        PyBufferGuard gZ {};
+        std::vector<std::uint64_t> fBuckets {};
+        std::vector<double> fX {};
+        std::vector<double> fZ {};
+        std::span<const std::uint64_t> bucketSpan {};
+        std::span<const double> xSpan {};
+        std::span<const double> zSpan {};
+
+        if (!ExtractUint64Span(bucketObj, gBuckets, fBuckets, bucketSpan)
+            || !ExtractDoubleSpan(objXObj, gX, fX, xSpan)
+            || !ExtractDoubleSpan(objZObj, gZ, fZ, zSpan))
+        {
+            return nullptr;
+        }
+
+        if (bucketSpan.size() != xSpan.size() || bucketSpan.size() != zSpan.size())
+        {
+            PyErr_SetString(PyExc_ValueError, "Mismatched input lengths in prune_top_k_buckets.");
+            return nullptr;
+        }
+
+        PruneTopKResult res {};
+        {
+            GilReleaseGuard gilFree {};
+            res = SelectTopKIndicesByBucket(bucketSpan, xSpan, zSpan, simX, simZ, static_cast<std::size_t>(topKRaw));
+        }
+
+        const auto keptCount { static_cast<PySsize>(res.keptIndices.size()) };
+        auto keptList { PyRef::Adopt(PyList_New(keptCount)) };
+        if (!keptList)
+            return nullptr;
+        for (PySsize i {}; i < keptCount; ++i)
+        {
+            auto idxVal { PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(res.keptIndices[static_cast<std::size_t>(i)]))) };
+            if (!idxVal)
+                return nullptr;
+            PyList_SetItem(keptList.Get(), i, idxVal.Release());
+        }
+
+        auto prunedVal { PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(res.prunedCount))) };
+        auto outTuple { PyRef::Adopt(PyTuple_New(2)) };
+        if (!prunedVal || !outTuple)
+            return nullptr;
+        PyTuple_SetItem(outTuple.Get(), 0, keptList.Release());
+        PyTuple_SetItem(outTuple.Get(), 1, prunedVal.Release());
+        return outTuple.Release();
+    }
+    catch (const std::bad_alloc&)
+    {
+        return PyErr_NoMemory();
+    }
+    catch (const std::exception& ex)
+    {
+        PyErr_SetString(PyExc_RuntimeError, ex.what());
         return nullptr;
     }
-
-    PyBufferGuard gBuckets {};
-    PyBufferGuard gX {};
-    PyBufferGuard gZ {};
-    std::vector<std::uint64_t> fBuckets {};
-    std::vector<double> fX {};
-    std::vector<double> fZ {};
-    std::span<const std::uint64_t> bucketSpan {};
-    std::span<const double> xSpan {};
-    std::span<const double> zSpan {};
-
-    if (!ExtractUint64Span(bucketObj, gBuckets, fBuckets, bucketSpan)
-        || !ExtractDoubleSpan(objXObj, gX, fX, xSpan)
-        || !ExtractDoubleSpan(objZObj, gZ, fZ, zSpan))
-    {
-        return nullptr;
-    }
-
-    if (bucketSpan.size() != xSpan.size() || bucketSpan.size() != zSpan.size())
-    {
-        PyErr_SetString(PyExc_ValueError, "Mismatched input lengths in prune_top_k_buckets.");
-        return nullptr;
-    }
-
-    PruneTopKResult res {};
-    {
-        GilReleaseGuard gilFree {};
-        res = SelectTopKIndicesByBucket(bucketSpan, xSpan, zSpan, simX, simZ, static_cast<std::size_t>(topKRaw));
-    }
-
-    const auto keptCount { static_cast<PySsize>(res.keptIndices.size()) };
-    auto keptList { PyRef::Adopt(PyList_New(keptCount)) };
-    if (!keptList)
-        return nullptr;
-    for (PySsize i {}; i < keptCount; ++i)
-        PyList_SetItem(keptList.Get(), i, PyLong_FromLongLong(static_cast<long long>(res.keptIndices[static_cast<std::size_t>(i)])));
-
-    auto outTuple { PyRef::Adopt(PyTuple_New(2)) };
-    if (!outTuple)
-        return nullptr;
-    PyTuple_SetItem(outTuple.Get(), 0, keptList.Release());
-    PyTuple_SetItem(outTuple.Get(), 1, PyLong_FromLongLong(static_cast<long long>(res.prunedCount)));
-    return outTuple.Release();
 }
 
 /**
@@ -431,20 +554,32 @@ namespace BBXY::SimTurbo
  */
 [[nodiscard]] auto PyPruneCandidatesDirect(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
-    PyObjectPtr candidatesList {};
-    PyObjectPtr simObj {};
-    PyObjectPtr preferredIds {};
-    long long topKRaw {};
-    if (PyArg_ParseTuple(args, "OOOL", &candidatesList, &simObj, &preferredIds, &topKRaw) == 0)
-        return nullptr;
-    if (topKRaw <= 0)
+    try
     {
-        PyErr_SetString(PyExc_ValueError, "topK must be positive.");
+        PyObjectPtr candidatesList {};
+        PyObjectPtr simObj {};
+        PyObjectPtr preferredIds {};
+        long long topKRaw {};
+        if (PyArg_ParseTuple(args, "OOOL", &candidatesList, &simObj, &preferredIds, &topKRaw) == 0)
+            return nullptr;
+        if (topKRaw <= 0)
+        {
+            PyErr_SetString(PyExc_ValueError, "topK must be positive.");
+            return nullptr;
+        }
+        return LotSpatialRegistry::Instance().PruneCandidatesDirect(
+            candidatesList, simObj, preferredIds, static_cast<std::size_t>(topKRaw)
+        );
+    }
+    catch (const std::bad_alloc&)
+    {
+        return PyErr_NoMemory();
+    }
+    catch (const std::exception& ex)
+    {
+        PyErr_SetString(PyExc_RuntimeError, ex.what());
         return nullptr;
     }
-    return LotSpatialRegistry::Instance().PruneCandidatesDirect(
-        candidatesList, simObj, preferredIds, static_cast<std::size_t>(topKRaw)
-    );
 }
 
 /**
@@ -504,56 +639,68 @@ namespace BBXY::SimTurbo
  */
 [[nodiscard]] auto PyMinEuclideanDistancePoints(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
-    PyObjectPtr srcXObj {};
-    PyObjectPtr srcZObj {};
-    PyObjectPtr srcLvlObj {};
-    PyObjectPtr dstXObj {};
-    PyObjectPtr dstZObj {};
-    PyObjectPtr dstLvlObj {};
-    double floorPenalty { 3.0 };
-
-    if (PyArg_ParseTuple(args, "OOOOOO|d", &srcXObj, &srcZObj, &srcLvlObj, &dstXObj, &dstZObj, &dstLvlObj, &floorPenalty) == 0)
-        return nullptr;
-
-    PyBufferGuard gSx {};
-    PyBufferGuard gSz {};
-    PyBufferGuard gSl {};
-    PyBufferGuard gDx {};
-    PyBufferGuard gDz {};
-    PyBufferGuard gDl {};
-
-    std::vector<double> fSx {};
-    std::vector<double> fSz {};
-    std::vector<double> fSl {};
-    std::vector<double> fDx {};
-    std::vector<double> fDz {};
-    std::vector<double> fDl {};
-
-    PointSoAView src {};
-    PointSoAView dst {};
-    if (!ExtractDoubleSpan(srcXObj, gSx, fSx, src.x)
-        || !ExtractDoubleSpan(srcZObj, gSz, fSz, src.z)
-        || !ExtractDoubleSpan(srcLvlObj, gSl, fSl, src.lvl)
-        || !ExtractDoubleSpan(dstXObj, gDx, fDx, dst.x)
-        || !ExtractDoubleSpan(dstZObj, gDz, fDz, dst.z)
-        || !ExtractDoubleSpan(dstLvlObj, gDl, fDl, dst.lvl))
+    try
     {
+        PyObjectPtr srcXObj {};
+        PyObjectPtr srcZObj {};
+        PyObjectPtr srcLvlObj {};
+        PyObjectPtr dstXObj {};
+        PyObjectPtr dstZObj {};
+        PyObjectPtr dstLvlObj {};
+        double floorPenalty { 3.0 };
+
+        if (PyArg_ParseTuple(args, "OOOOOO|d", &srcXObj, &srcZObj, &srcLvlObj, &dstXObj, &dstZObj, &dstLvlObj, &floorPenalty) == 0)
+            return nullptr;
+
+        PyBufferGuard gSx {};
+        PyBufferGuard gSz {};
+        PyBufferGuard gSl {};
+        PyBufferGuard gDx {};
+        PyBufferGuard gDz {};
+        PyBufferGuard gDl {};
+
+        std::vector<double> fSx {};
+        std::vector<double> fSz {};
+        std::vector<double> fSl {};
+        std::vector<double> fDx {};
+        std::vector<double> fDz {};
+        std::vector<double> fDl {};
+
+        PointSoAView src {};
+        PointSoAView dst {};
+        if (!ExtractDoubleSpan(srcXObj, gSx, fSx, src.x)
+            || !ExtractDoubleSpan(srcZObj, gSz, fSz, src.z)
+            || !ExtractDoubleSpan(srcLvlObj, gSl, fSl, src.lvl)
+            || !ExtractDoubleSpan(dstXObj, gDx, fDx, dst.x)
+            || !ExtractDoubleSpan(dstZObj, gDz, fDz, dst.z)
+            || !ExtractDoubleSpan(dstLvlObj, gDl, fDl, dst.lvl))
+        {
+            return nullptr;
+        }
+
+        if (src.x.size() != src.z.size() || src.x.size() != src.lvl.size()
+            || dst.x.size() != dst.z.size() || dst.x.size() != dst.lvl.size())
+        {
+            PyErr_SetString(PyExc_ValueError, "Mismatched point coordinate lengths in min_euclidean_distance_points.");
+            return nullptr;
+        }
+
+        double result {};
+        {
+            GilReleaseGuard gilFree {};
+            result = MinEuclideanPointSetDistance(src, dst, floorPenalty);
+        }
+        return PyFloat_FromDouble(result);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return PyErr_NoMemory();
+    }
+    catch (const std::exception& ex)
+    {
+        PyErr_SetString(PyExc_RuntimeError, ex.what());
         return nullptr;
     }
-
-    if (src.x.size() != src.z.size() || src.x.size() != src.lvl.size()
-        || dst.x.size() != dst.z.size() || dst.x.size() != dst.lvl.size())
-    {
-        PyErr_SetString(PyExc_ValueError, "Mismatched point coordinate lengths in min_euclidean_distance_points.");
-        return nullptr;
-    }
-
-    double result {};
-    {
-        GilReleaseGuard gilFree {};
-        result = MinEuclideanPointSetDistance(src, dst, floorPenalty);
-    }
-    return PyFloat_FromDouble(result);
 }
 
 /**
@@ -563,57 +710,69 @@ namespace BBXY::SimTurbo
  */
 [[nodiscard]] auto PyComputePostureHeuristicsBatch(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
-    PyObjectPtr nodesList {};
-    PyObjectPtr outDict {};
-    PyObjectPtr destTargetsSet {};
-    RightBatchParams params {};
-    int isPutInInvInt {};
-    PyObjectPtr interactionSim {};
-    PyObjectPtr pathLeftLast {};
-    PyObjectPtr mobileNodeType {};
-
-    if (PyArg_ParseTuple(
-            args,
-            "OOOdddiddddddiOOOdd",
-            &nodesList,
-            &outDict,
-            &destTargetsSet,
-            &params.simX,
-            &params.simZ,
-            &params.simLvl,
-            &params.viaMode,
-            &params.viaX1,
-            &params.viaZ1,
-            &params.viaLvl1,
-            &params.viaX2,
-            &params.viaZ2,
-            &params.viaLvl2,
-            &isPutInInvInt,
-            &interactionSim,
-            &pathLeftLast,
-            &mobileNodeType,
-            &params.costStandard,
-            &params.floorPenalty
-        ) == 0)
+    try
     {
+        PyObjectPtr nodesList {};
+        PyObjectPtr outDict {};
+        PyObjectPtr destTargetsSet {};
+        RightBatchParams params {};
+        int isPutInInvInt {};
+        PyObjectPtr interactionSim {};
+        PyObjectPtr pathLeftLast {};
+        PyObjectPtr mobileNodeType {};
+
+        if (PyArg_ParseTuple(
+                args,
+                "OOOdddiddddddiOOOdd",
+                &nodesList,
+                &outDict,
+                &destTargetsSet,
+                &params.simX,
+                &params.simZ,
+                &params.simLvl,
+                &params.viaMode,
+                &params.viaX1,
+                &params.viaZ1,
+                &params.viaLvl1,
+                &params.viaX2,
+                &params.viaZ2,
+                &params.viaLvl2,
+                &isPutInInvInt,
+                &interactionSim,
+                &pathLeftLast,
+                &mobileNodeType,
+                &params.costStandard,
+                &params.floorPenalty
+            ) == 0)
+        {
+            return nullptr;
+        }
+        params.isPutInInventory = (isPutInInvInt != 0);
+
+        const auto written {
+            ComputePostureHeuristicsBatchDirect(
+                nodesList,
+                outDict,
+                destTargetsSet,
+                interactionSim,
+                pathLeftLast,
+                mobileNodeType,
+                params
+            )
+        };
+        if (written < 0)
+            return nullptr;
+        return PyLong_FromLongLong(static_cast<long long>(written));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return PyErr_NoMemory();
+    }
+    catch (const std::exception& ex)
+    {
+        PyErr_SetString(PyExc_RuntimeError, ex.what());
         return nullptr;
     }
-    params.isPutInInventory = (isPutInInvInt != 0);
-
-    const auto written {
-        PostureHeuristicEngine::Instance().ComputeRightBatchDirect(
-            nodesList,
-            outDict,
-            destTargetsSet,
-            interactionSim,
-            pathLeftLast,
-            mobileNodeType,
-            params
-        )
-    };
-    if (written < 0)
-        return nullptr;
-    return PyLong_FromLongLong(static_cast<long long>(written));
 }
 
 /**
@@ -623,18 +782,30 @@ namespace BBXY::SimTurbo
  */
 [[nodiscard]] auto PyFastShortestPathGen(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
-    PyObjectPtr sources {};
-    PyObjectPtr isDestFn {};
-    PyObjectPtr getNeighborsFn {};
-    PyObjectPtr costFn {};
-    PyObjectPtr heuristicFn {};
-    long long maxIterations { 100000 };
-    PyObjectPtr pathCls {};
+    try
+    {
+        PyObjectPtr sources {};
+        PyObjectPtr isDestFn {};
+        PyObjectPtr getNeighborsFn {};
+        PyObjectPtr costFn {};
+        PyObjectPtr heuristicFn {};
+        long long maxIterations { 100000 };
+        PyObjectPtr pathCls {};
 
-    if (PyArg_ParseTuple(args, "OOOOOLO", &sources, &isDestFn, &getNeighborsFn, &costFn, &heuristicFn, &maxIterations, &pathCls) == 0)
+        if (PyArg_ParseTuple(args, "OOOOOLO", &sources, &isDestFn, &getNeighborsFn, &costFn, &heuristicFn, &maxIterations, &pathCls) == 0)
+            return nullptr;
+
+        return CreateFastShortestPathIter(sources, isDestFn, getNeighborsFn, costFn, heuristicFn, maxIterations, pathCls);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return PyErr_NoMemory();
+    }
+    catch (const std::exception& ex)
+    {
+        PyErr_SetString(PyExc_RuntimeError, ex.what());
         return nullptr;
-
-    return CreateFastShortestPathIter(sources, isDestFn, getNeighborsFn, costFn, heuristicFn, maxIterations, pathCls);
+    }
 }
 
 /**
@@ -775,7 +946,7 @@ namespace BBXY::SimTurbo
 
 /**
  * @brief Python 接口：构造 4.0 SuperInteraction.potential_interactions 零生成器原生描述符。
- * @param args (aop_type, source_autonomy, orig_pot_fn, orig_gen_aop_fn, fast_base_ref)
+ * @param args (aop_type, source_autonomy, orig_pot_fn[, orig_gen_aop_fn, fast_base_ref, orig_aop_init])
  */
 [[nodiscard]] auto PyMakeFastPotentialInteractions(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
@@ -784,27 +955,65 @@ namespace BBXY::SimTurbo
     PyObjectPtr origPotFn {};
     PyObjectPtr origGenAopFn { nullptr };
     PyObjectPtr fastBaseRef { nullptr };
-    if (PyArg_ParseTuple(args, "OOO|OO", &aopTypeObj, &sourceAutonomy, &origPotFn, &origGenAopFn, &fastBaseRef) == 0)
+    PyObjectPtr origAopInit { nullptr };
+    if (PyArg_ParseTuple(args, "OOO|OOO", &aopTypeObj, &sourceAutonomy, &origPotFn, &origGenAopFn, &fastBaseRef, &origAopInit) == 0)
         return nullptr;
+    if (!IsPyTypeObject(aopTypeObj))
+    {
+        PyErr_SetString(PyExc_TypeError, "aop_type must be a Python type object.");
+        return nullptr;
+    }
     return CreateFastPotentialInter(
         reinterpret_cast<PyTypePtr>(aopTypeObj),
         sourceAutonomy,
         origPotFn,
         origGenAopFn,
-        fastBaseRef
+        fastBaseRef,
+        origAopInit
     );
 }
 
 /**
  * @brief Python 接口：构造 4.0 ScriptObject.super_affordances flexmethod 语义原生描述符。
- * @param args (orig_fn,)
+ * @param args (orig_fn[, expected_is_avail_fn])
  */
 [[nodiscard]] auto PyMakeFastSuperAffordances(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
     PyObjectPtr origFn {};
-    if (PyArg_ParseTuple(args, "O", &origFn) == 0)
+    PyObjectPtr expectedAvailFn { nullptr };
+    if (PyArg_ParseTuple(args, "O|O", &origFn, &expectedAvailFn) == 0)
         return nullptr;
-    return CreateFastSuperAffordances(origFn);
+    return CreateFastSuperAffordances(origFn, expectedAvailFn);
+}
+
+/**
+ * @brief Python 接口：统一分配下一个 1..65535 AOP ID（供替换 AffordanceObjectPair.get_next_aop_id）。
+ */
+[[nodiscard]] auto PyNextAopId(PyObjectPtr, PyObjectPtr) noexcept -> PyObjectPtr
+{
+    return NextAopIdPy();
+}
+
+/**
+ * @brief Python 接口：将原生 AOP ID 计数器同步为指定起始值。
+ * @param args (next_val,)
+ */
+[[nodiscard]] auto PySyncAopIdCounter(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
+{
+    unsigned long long nextVal {};
+    if (PyArg_ParseTuple(args, "K", &nextVal) == 0)
+        return nullptr;
+    const auto wrapped { (nextVal == 0ULL) ? 1U : static_cast<std::uint32_t>(((nextVal - 1ULL) % 65535ULL) + 1ULL) };
+    SyncAopIdCounter(wrapped);
+    return ReturnPyNone();
+}
+
+/**
+ * @brief Python 接口：读取当前原生 AOP ID 计数器值（用于停用还原回写）。
+ */
+[[nodiscard]] auto PyGetAopIdCounter(PyObjectPtr, PyObjectPtr) noexcept -> PyObjectPtr
+{
+    return PyLong_FromLongLong(static_cast<long long>(GetAopIdCounter()));
 }
 
 /**
@@ -866,16 +1075,17 @@ namespace BBXY::SimTurbo
 }
 
 /**
- * @brief Python 接口：回传本帧模拟实际耗时与排空标志。
- * @param args (elapsed_ms, finished)
+ * @brief Python 接口：回传本帧模拟实际耗时、排空标志与当前倍速。
+ * @param args (elapsed_ms, finished[, clock_speed=1])
  */
 [[nodiscard]] auto PyPacingRecordTick(PyObjectPtr, PyObjectPtr args) noexcept -> PyObjectPtr
 {
     double elapsedMs {};
     int finishedInt {};
-    if (PyArg_ParseTuple(args, "di", &elapsedMs, &finishedInt) == 0)
+    int clockSpeed { 1 };
+    if (PyArg_ParseTuple(args, "di|i", &elapsedMs, &finishedInt, &clockSpeed) == 0)
         return nullptr;
-    NativePacingController::Instance().RecordTickResult(elapsedMs, finishedInt != 0);
+    NativePacingController::Instance().RecordTickResult(elapsedMs, finishedInt != 0, clockSpeed);
     return ReturnPyNone();
 }
 
@@ -1017,6 +1227,9 @@ PyMethodDef moduleMethods[] {
     { "make_fast_super_affordances", &PyMakeFastSuperAffordances, methVarargs, "Create 4.0 cached flexmethod accelerator for ScriptObject.super_affordances." },
     { "make_fast_pair_memo", &PyMakeFastPairMemo, methVarargs, "Create 4.0 bounded O(1) memoizer for immutable PostureManifestEntry.intersect." },
     { "clear_aop_pipeline_caches", &PyClearAopPipelineCaches, methNoargs, "Clear 4.0 FastAopPipeline static caches." },
+    { "next_aop_id", &PyNextAopId, methNoargs, "Return next unified 1..65535 AOP ID shared across Python and C++." },
+    { "sync_aop_id_counter", &PySyncAopIdCounter, methVarargs, "Synchronize unified native AOP ID counter with EA UniqueIdGenerator." },
+    { "get_aop_id_counter", &PyGetAopIdCounter, methNoargs, "Read current unified native AOP ID counter." },
     { "pacing_now_ms", &PyPacingNowMs, methNoargs, "Return high-precision monotonic QPC timestamp in milliseconds." },
     { "pacing_notify_player_burst", &PyPacingNotifyPlayerBurst, methVarargs, "Activate player command VIP pacing burst window." },
     { "pacing_compute_budget", &PyPacingComputeBudget, methVarargs, "Compute closed-loop adaptive simulation time-slice budget in milliseconds." },
@@ -1034,7 +1247,7 @@ PyMethodDef moduleMethods[] {
 PyModuleDef moduleDef {
     .mBase = { { 1, nullptr }, nullptr, 0, nullptr },
     .mName = "simturbo_native_x64",
-    .mDoc = "SimTurbo v1.0.0 native simulation accelerator written in C++23 with AVX2 SIMD and GIL-free execution.",
+    .mDoc = "SimTurbo v1.0.1 native simulation accelerator written in C++23 with AVX2 SIMD and GIL-free execution.",
     .mSize = -1,
     .mMethods = moduleMethods,
     .mSlots = nullptr,
@@ -1051,6 +1264,14 @@ PyModuleDef moduleDef {
 extern "C" __declspec(dllexport) auto PyInit_simturbo_native_x64() -> BBXY::SimTurbo::PyObjectPtr
 {
     using namespace BBXY::SimTurbo;
+    if (!HasRuntimeAvx2Support())
+    {
+        PyErr_SetString(
+            PyExc_RuntimeError,
+            "SimTurbo native accelerator requires an AVX2-capable x64 CPU; falling back to pure-Python engine."
+        );
+        return nullptr;
+    }
     if (PyType_Ready(GetFastCachedTestType()) < 0)
         return nullptr;
     if (PyType_Ready(GetFastCachedType()) < 0)
@@ -1079,12 +1300,19 @@ extern "C" __declspec(dllexport) auto PyInit_simturbo_native_x64() -> BBXY::SimT
         return nullptr;
     if (!ReadyFastAopPipelineTypes())
         return nullptr;
-    static_cast<void>(GetInternedKeys());
-    static_cast<void>(GetSpatialAttrs());
-    static_cast<void>(GetPostureAttrs());
-    static_cast<void>(GetDispatchAttrs());
-    static_cast<void>(GetEvalAttrs());
-    static_cast<void>(GetAopAttrs());
+    const auto& cacheKeys { GetInternedKeys() };
+    const auto& spatialAttrs { GetSpatialAttrs() };
+    const auto& postureAttrs { GetPostureAttrs() };
+    const auto& dispatchAttrs { GetDispatchAttrs() };
+    const auto& evalAttrs { GetEvalAttrs() };
+    const auto& aopAttrs { GetAopAttrs() };
+    if (cacheKeys.kwMarker == nullptr || cacheKeys.emptyTuple == nullptr
+        || spatialAttrs.attrId == nullptr || postureAttrs.attrGraphNode == nullptr
+        || dispatchAttrs.attrKeyMaps == nullptr || evalAttrs.attrSimInfo == nullptr
+        || aopAttrs.attrKwargs == nullptr || aopAttrs.emptyTuple == nullptr)
+    {
+        return PyErr_NoMemory();
+    }
     return PyModule_Create2(&moduleDef, pyApiVersion);
 }
 

@@ -51,7 +51,7 @@ def build_ts4script(pkg_name, out_filename):
 def write_default_cfg():
     cfg_path = os.path.join(DIST_DIR, "SimTurbo_L1.cfg")
     content = (
-        "# SimTurbo v1.0.0 (C++23 + AVX2 Native) Configuration\n"
+        "# SimTurbo v1.0.1 (C++23 + AVX2 Native) Configuration\n"
         "# All native acceleration modules, adaptive pacing, and deterministic watchdog are enabled by default.\n"
         "# Automatically yields (COEXIST) when SFU v3 or Simulation Timeline Unclogger is detected.\n"
         "# In-game cheat console (Ctrl+Shift+C): simturbo.status | simturbo.diag | simturbo.l1 on|off\n\n"
@@ -86,7 +86,14 @@ def write_default_cfg():
 
 
 if __name__ == "__main__":
+    if sys.version_info[:2] != (3, 7):
+        raise SystemExit(
+            "SimTurbo .ts4script MUST be compiled with CPython 3.7 (matching The Sims 4), got {}".format(
+                sys.version.split()[0]
+            )
+        )
     print("Python:", sys.version.split()[0])
     build_ts4script("simturbo_profiler", "SimTurbo_Profiler.ts4script")
     build_ts4script("simturbo_l1", "SimTurbo_L1.ts4script")
     write_default_cfg()
+    shutil.rmtree(os.path.join(ROOT, "_build_tmp"), ignore_errors=True)

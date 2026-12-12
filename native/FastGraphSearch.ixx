@@ -1,5 +1,6 @@
 module;
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -46,7 +47,12 @@ struct GraphHeapEntry
 {
     if (lhs.hasNumericF && rhs.hasNumericF)
     {
-        if (lhs.fCost != rhs.fCost)
+        // NaN 严格全序化：所有有限值严格小于 NaN，同为 NaN 时按入堆序号破平
+        const auto lNan { std::isnan(lhs.fCost) };
+        const auto rNan { std::isnan(rhs.fCost) };
+        if (lNan != rNan)
+            return rNan;
+        if (!lNan && lhs.fCost != rhs.fCost)
             return lhs.fCost < rhs.fCost;
         return lhs.order < rhs.order;
     }
@@ -107,9 +113,19 @@ struct ShortestPathState
      * @param entry 待压入条目。
      * @returns 无异常返回 true。
      */
-    [[nodiscard]] auto Push(GraphHeapEntry entry) noexcept -> bool
+    [[nodiscard]] auto Push(GraphHeapEntry entry) -> bool
     {
-        heap.push_back(entry);
+        try
+        {
+            heap.push_back(entry);
+        }
+        catch (const std::bad_alloc&)
+        {
+            PyDecRef(entry.item);
+            PyDecRef(entry.fObj);
+            PyErr_NoMemory();
+            return false;
+        }
         auto idx { heap.size() - 1 };
         auto err { false };
         while (idx > 0)
@@ -127,9 +143,7 @@ struct ShortestPathState
     }
 
     /**
-     * @brief 从最小堆弹出代价最小条目（调用方接管返回条目的引用所有权）。
-     * @param outEntry 输出弹出的条目。
-     * @returns 无异常返回 true。
+     * @brief 从最小堆弹出代价最小条目（调用方仅在返回 true 时接管引用所有权；失败时内部自动释放防止泄漏）。
      */
     [[nodiscard]] auto Pop(GraphHeapEntry& outEntry) noexcept -> bool
     {
@@ -157,13 +171,21 @@ struct ShortestPathState
             {
                 const auto rightSmaller { GraphHeapLess(heap[right], heap[left], err) };
                 if (err)
+                {
+                    PyClear(outEntry.item);
+                    PyClear(outEntry.fObj);
                     return false;
+                }
                 if (rightSmaller)
                     smallest = right;
             }
             const auto childSmaller { GraphHeapLess(heap[smallest], heap[idx], err) };
             if (err)
+            {
+                PyClear(outEntry.item);
+                PyClear(outEntry.fObj);
                 return false;
+            }
             if (!childSmaller)
                 break;
             std::swap(heap[idx], heap[smallest]);
@@ -204,6 +226,8 @@ struct FastShortestPathIterObject
     long long iterations;
     /** @brief 迭代是否已自然结束或异常终止。 */
     bool exhausted;
+    /** @brief 重入防护标志（等价 Python 生成器 running）。 */
+    bool running;
 };
 
 /**
@@ -328,18 +352,23 @@ struct FastShortestPathIterObject
     RawPtr<FastShortestPathIterObject> self,
     PyObjectPtr goalNode,
     PyObjectPtr costObj
-) noexcept -> PyObjectPtr
+) -> PyObjectPtr
 {
     auto& buf { self->state->backtrackBuf };
     buf.clear();
     buf.push_back(goalNode);
 
+    const auto maxSteps { static_cast<std::size_t>(std::max<PySsize>(PyDict_Size(self->prevMap), 0)) + 1 };
     auto* curr { goalNode };
-    while (true)
+    while (buf.size() <= maxSteps)
     {
-        auto* prev { PyDict_GetItem(self->prevMap, curr) };
+        auto* prev { PyDict_GetItemWithError(self->prevMap, curr) };
         if (prev == nullptr)
+        {
+            if (PyErr_Occurred() != nullptr)
+                return nullptr;
             break;
+        }
         buf.push_back(prev);
         curr = prev;
     }
@@ -360,42 +389,78 @@ struct FastShortestPathIterObject
 }
 
 /**
- * @brief FastShortestPathIter 析构函数：严格释放全部 Python 引用与 C++ 状态对象。
- * @param selfObj 迭代器对象。
+ * @brief FastShortestPathIter.close()：支持标准生成器 close() 协议主动释放内部堆与引用。
+ */
+[[nodiscard]] auto FastShortestPathIterClose(PyObjectPtr selfObj, PyObjectPtr) noexcept -> PyObjectPtr
+{
+    auto* self { reinterpret_cast<RawPtr<FastShortestPathIterObject>>(selfObj) };
+    if (self->running)
+    {
+        PyErr_SetString(PyExc_ValueError, "generator already executing");
+        return nullptr;
+    }
+    self->exhausted = true;
+    delete self->state;
+    self->state = nullptr;
+    return ReturnPyNone();
+}
+
+/** @brief FastShortestPathIter 方法表。 */
+inline PyMethodDef fastShortestPathMethods[] {
+    { "close", &FastShortestPathIterClose, methNoargs, "Close iterator and release search state." },
+    { nullptr, nullptr, 0, nullptr }
+};
+
+/**
+ * @brief FastShortestPathIter 析构函数：遵循 Py_CLEAR 顺序严格释放全部 Python 引用与 C++ 状态对象。
  */
 auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastShortestPathIterObject>>(selfObj) };
     delete self->state;
     self->state = nullptr;
-    PyDecRef(self->isDestFn);
-    PyDecRef(self->getNeighborsFn);
-    PyDecRef(self->costFn);
-    PyDecRef(self->heuristicFn);
-    PyDecRef(self->pathCls);
-    PyDecRef(self->minCosts);
-    PyDecRef(self->prevMap);
-    PyDecRef(self->visitedSet);
+    PyClear(self->isDestFn);
+    PyClear(self->getNeighborsFn);
+    PyClear(self->costFn);
+    PyClear(self->heuristicFn);
+    PyClear(self->pathCls);
+    PyClear(self->minCosts);
+    PyClear(self->prevMap);
+    PyClear(self->visitedSet);
     PyObject_Free(selfObj);
 }
 
 /**
  * @brief FastShortestPathIter 核心步进函数（tp_iternext），100% 等价 EA algos.shortest_path_gen 主循环。
- * @param selfObj 迭代器对象。
- * @returns 下一个最优 algos.Path 对象；耗尽返回 nullptr（不设异常）；异常返回 nullptr。
  */
 [[nodiscard]] auto FastShortestPathIterNext(PyObjectPtr selfObj) noexcept -> PyObjectPtr
 {
     auto* self { reinterpret_cast<RawPtr<FastShortestPathIterObject>>(selfObj) };
+    if (self->running)
+    {
+        PyErr_SetString(PyExc_ValueError, "generator already executing");
+        return nullptr;
+    }
     if (self->exhausted || self->state == nullptr)
         return nullptr;
 
-    auto* state { self->state };
-    while (self->iterations < self->maxIterations)
+    struct RunningGuard final
     {
-        if (state->heap.empty())
+        bool& flag;
+        explicit RunningGuard(bool& f) noexcept : flag { f } { flag = true; }
+        ~RunningGuard() noexcept { flag = false; }
+    };
+    RunningGuard runGuard { self->running };
+
+    try
+    {
+    auto* state { self->state };
+    while (!state->heap.empty())
+    {
+        if (self->iterations >= self->maxIterations)
         {
             self->exhausted = true;
+            PyErr_Format(PyExc_RuntimeError, "get_shortest_path() exceeded the maximum %lld iterations.", self->maxIterations);
             return nullptr;
         }
         ++self->iterations;
@@ -430,13 +495,14 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
             return nullptr;
         }
 
-        // 3. 读取当前最小已知代价
-        auto currCostRef { PyRef::Borrow(PyDict_GetItem(self->minCosts, curr)) };
-        if (!currCostRef)
+        // 3. 读取当前最小已知代价（使用 PyDict_GetItemWithError 不吞异常）
+        auto* currCostBorrowed { PyDict_GetItemWithError(self->minCosts, curr) };
+        if (currCostBorrowed == nullptr)
         {
             self->exhausted = true;
             return nullptr;
         }
+        auto currCostRef { PyRef::Borrow(currCostBorrowed) };
         double currCostVal {};
         const auto currCostNum { TryFastExtractDouble(currCostRef.Get(), currCostVal) };
 
@@ -540,7 +606,12 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
                 return nullptr;
             }
 
-            auto* prevMinBorrowed { PyDict_GetItem(self->minCosts, succ) };
+            auto* prevMinBorrowed { PyDict_GetItemWithError(self->minCosts, succ) };
+            if (prevMinBorrowed == nullptr && PyErr_Occurred() != nullptr)
+            {
+                self->exhausted = true;
+                return nullptr;
+            }
             auto shouldRelax { prevMinBorrowed == nullptr };
             if (!shouldRelax)
             {
@@ -590,10 +661,15 @@ auto FastShortestPathIterDealloc(PyObjectPtr selfObj) noexcept -> void
         }
     }
 
-    // 与 EA 完全一致：达到 maximum_iterations 仍未清空队列则抛出 RuntimeError
     self->exhausted = true;
-    PyErr_Format(PyExc_RuntimeError, "get_shortest_path() exceeded the maximum %lld iterations.", self->maxIterations);
     return nullptr;
+    }
+    catch (const std::bad_alloc&)
+    {
+        self->exhausted = true;
+        PyErr_NoMemory();
+        return nullptr;
+    }
 }
 
 /** @brief FastShortestPathIter CPython 类型对象。 */
@@ -613,7 +689,7 @@ inline PyTypeObject FastShortestPathIterType {
     0,
     PyObject_SelfIter,
     FastShortestPathIterNext,
-    nullptr, nullptr, nullptr,
+    fastShortestPathMethods, nullptr, nullptr,
     nullptr, nullptr,
     nullptr, nullptr,
     0,
@@ -650,7 +726,7 @@ inline PyTypeObject FastShortestPathIterType {
     PyObjectPtr heuristicFn,
     long long maxIterations,
     PyObjectPtr pathCls
-) noexcept -> PyObjectPtr
+) -> PyObjectPtr
 {
     auto* raw { PyType_GenericAlloc(&FastShortestPathIterType, 0) };
     if (raw == nullptr)
@@ -676,14 +752,19 @@ inline PyTypeObject FastShortestPathIterType {
     self->maxIterations = maxIterations;
     self->iterations = 0;
     self->exhausted = false;
+    self->running = false;
 
     if (self->minCosts == nullptr || self->prevMap == nullptr || self->visitedSet == nullptr || self->state == nullptr)
+    {
+        if (PyErr_Occurred() == nullptr)
+            PyErr_NoMemory();
         return nullptr;
+    }
 
     self->state->heap.reserve(128);
     self->state->backtrackBuf.reserve(32);
 
-    // 填充初始起点集合并建堆
+    // 填充初始起点集合并建堆（先将 sources 完整快照入私有 minCosts，防止回调中途修改外部字典引发 UAF）
     const auto isDict { PyObject_IsInstance(sources, reinterpret_cast<PyObjectPtr>(&PyDict_Type)) };
     if (isDict < 0)
         return nullptr;
@@ -699,9 +780,15 @@ inline PyTypeObject FastShortestPathIterType {
             {
                 if (PyDict_SetItem(self->minCosts, key, val) != 0)
                     return nullptr;
+            }
+            pos = 0;
+            while (PyDict_Next(self->minCosts, &pos, &key, &val) != 0)
+            {
+                auto kHold { PyRef::Borrow(key) };
+                auto vHold { PyRef::Borrow(val) };
                 double cVal {};
-                const auto cNum { TryFastExtractDouble(val, cVal) };
-                if (!PushWithHeuristic(self, key, key, false, cNum, cVal, val))
+                const auto cNum { TryFastExtractDouble(vHold.Get(), cVal) };
+                if (!PushWithHeuristic(self, kHold.Get(), kHold.Get(), false, cNum, cVal, vHold.Get()))
                     return nullptr;
             }
         }

@@ -23,15 +23,15 @@ import functools
 import heapq
 
 from simturbo_l1.config import CONFIG
-from simturbo_l1.native_bridge import get_native
+from simturbo_l1.native_bridge import get_loaded_native, get_native
 
 _INSTALLED = False
 _SYNC_HOOKS_INSTALLED = False
 
 
 def clear_spatial_registry():
-    """清空 C++23 常驻地段 SoA 空间缓存（切图或关闭模块时调用）。"""
-    mod = get_native()
+    """清空 C++23 常驻地段 SoA 空间缓存（无视总开关直接清理已加载原生模块）。"""
+    mod = get_loaded_native()
     if mod is not None and hasattr(mod, "clear_spatial_registry"):
         try:
             mod.clear_spatial_registry()
@@ -203,6 +203,18 @@ def prune_candidates(sim, candidates, top_k, use_native=True, use_direct_soa=Tru
             kept.append(obj)
             continue
 
+        # 个人专属归属家具（如指定床铺/专属电脑/私人物品）一律豁免，避免误剪 Sim 自己的物件
+        oc = getattr(obj, "ownership_component", None)
+        if oc is not None:
+            get_owner = getattr(oc, "get_sim_owner_id", None)
+            if callable(get_owner):
+                try:
+                    if get_owner():
+                        kept.append(obj)
+                        continue
+                except Exception:
+                    pass
+
         in_use_by = getattr(obj, "in_use_by", None)
         if callable(in_use_by):
             try:
@@ -253,7 +265,9 @@ def prune_candidates(sim, candidates, top_k, use_native=True, use_direct_soa=Tru
             CONFIG.record_error("native_l2")
             bucket_keys_tuple = list(bucket_u64)
 
-    # 纯 Python L1.5 安全后备实现
+    # 纯 Python L1.5 安全后备实现（同时兼容 cand_n < 32 时 use_array_native=True 的安全回退）
+    if bucket_keys_tuple is None:
+        bucket_keys_tuple = bucket_u64
     buckets = {}
     for idx in range(cand_n):
         bkey = bucket_keys_tuple[idx]
@@ -284,10 +298,13 @@ def prune_candidates(sim, candidates, top_k, use_native=True, use_direct_soa=Tru
 def _mark_dirty_safe(obj):
     if obj is None:
         return
-    mod = get_native()
+    mod = get_loaded_native()
     if mod is not None:
         try:
             mod.mark_object_dirty(obj)
+            part_owner = getattr(obj, "part_owner", None)
+            if part_owner is not None and part_owner is not obj:
+                mod.mark_object_dirty(part_owner)
         except Exception:
             pass
 
@@ -309,7 +326,7 @@ def _install_spatial_sync_hooks():
                 try:
                     return orig_rm(self, obj, *args, **kwargs)
                 finally:
-                    mod = get_native()
+                    mod = get_loaded_native()
                     if mod is not None and obj is not None:
                         try:
                             mod.remove_object(obj)
@@ -326,9 +343,9 @@ def _install_spatial_sync_hooks():
         orig_zone_rm = Zone.on_remove
         if not getattr(orig_zone_rm, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_zone_rm)
-            def _sync_zone_remove(self):
+            def _sync_zone_remove(self, *args, **kwargs):
                 try:
-                    return orig_zone_rm(self)
+                    return orig_zone_rm(self, *args, **kwargs)
                 finally:
                     clear_spatial_registry()
             _sync_zone_remove._simturbo_l2_spatial_sync = True
@@ -337,9 +354,9 @@ def _install_spatial_sync_hooks():
         orig_bb_exit = Zone.on_build_buy_exit
         if not getattr(orig_bb_exit, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_bb_exit)
-            def _sync_bb_exit(self):
+            def _sync_bb_exit(self, *args, **kwargs):
                 try:
-                    return orig_bb_exit(self)
+                    return orig_bb_exit(self, *args, **kwargs)
                 finally:
                     clear_spatial_registry()
             _sync_bb_exit._simturbo_l2_spatial_sync = True
@@ -347,17 +364,23 @@ def _install_spatial_sync_hooks():
     except Exception:
         pass
 
-    # 3. GameObject.on_location_changed -> 家具移动、换楼层、进出室内外标脏
+    # 3. GameObject.on_location_changed -> 家具移动、换楼层、进出室内外及新旧父物体联动标脏
     try:
         from objects.game_object import GameObject
         orig_loc = GameObject.on_location_changed
         if not getattr(orig_loc, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_loc)
-            def _sync_loc_changed(self, old_location):
+            def _sync_loc_changed(self, old_location, *args, **kwargs):
+                old_parent = getattr(old_location, "parent", None)
                 try:
-                    return orig_loc(self, old_location)
+                    return orig_loc(self, old_location, *args, **kwargs)
                 finally:
                     _mark_dirty_safe(self)
+                    if old_parent is not None:
+                        _mark_dirty_safe(old_parent)
+                    new_parent = getattr(self, "parent", None)
+                    if new_parent is not None and new_parent is not old_parent:
+                        _mark_dirty_safe(new_parent)
             _sync_loc_changed._simturbo_l2_spatial_sync = True
             GameObject.on_location_changed = _sync_loc_changed
     except Exception:
@@ -385,9 +408,9 @@ def _install_spatial_sync_hooks():
         orig_add_res = ReservationMixin.add_reservation_handler
         if not getattr(orig_add_res, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_add_res)
-            def _sync_add_res(self, reservation_handler):
+            def _sync_add_res(self, reservation_handler, *args, **kwargs):
                 try:
-                    return orig_add_res(self, reservation_handler)
+                    return orig_add_res(self, reservation_handler, *args, **kwargs)
                 finally:
                     _mark_dirty_safe(self)
             _sync_add_res._simturbo_l2_spatial_sync = True
@@ -396,9 +419,9 @@ def _install_spatial_sync_hooks():
         orig_rm_res = ReservationMixin.remove_reservation_handler
         if not getattr(orig_rm_res, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_rm_res)
-            def _sync_rm_res(self, reservation_handler):
+            def _sync_rm_res(self, reservation_handler, *args, **kwargs):
                 try:
-                    return orig_rm_res(self, reservation_handler)
+                    return orig_rm_res(self, reservation_handler, *args, **kwargs)
                 finally:
                     _mark_dirty_safe(self)
             _sync_rm_res._simturbo_l2_spatial_sync = True
@@ -412,10 +435,10 @@ def _install_spatial_sync_hooks():
         orig_parent = ClientObjectMixin.on_parent_change
         if not getattr(orig_parent, "_simturbo_l2_spatial_sync", False):
             @functools.wraps(orig_parent)
-            def _sync_parent_change(self, parent):
+            def _sync_parent_change(self, parent, *args, **kwargs):
                 old_parent = getattr(self, "parent", None)
                 try:
-                    return orig_parent(self, parent)
+                    return orig_parent(self, parent, *args, **kwargs)
                 finally:
                     _mark_dirty_safe(self)
                     if old_parent is not None:
@@ -477,12 +500,8 @@ def install():
             yield from orig(self, motives)
             return
 
-        try:
-            raw_candidates = list(orig(self, motives))
-        except Exception:
-            CONFIG.record_error("autonomy_pruner")
-            yield from orig(self, motives)
-            return
+        # 绝不将 orig 生成器异常捕获后二次重跑
+        raw_candidates = list(orig(self, motives))
 
         raw_len = len(raw_candidates)
         self._simturbo_last_raw_count = raw_len

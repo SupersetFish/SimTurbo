@@ -651,13 +651,19 @@ def make_accelerated_heuristic(
 
 
 def _run_gen_with_ctx(gen, ctx_entry):
-    """围绕每次 next/send/throw 严格压栈/弹栈，确保多个交错迭代的 PostureGraph 生成器互不污染上下文。"""
+    """单 yield 状态机：围绕每次 send/throw 严格压栈/弹栈，完整支持连续 throw、GeneratorExit 与 close 清理。"""
     send_val = None
+    pending_exc = None
     try:
         while True:
             _ACTIVE_PG_CTX.append(ctx_entry)
             try:
-                item = gen.send(send_val)
+                if pending_exc is not None:
+                    exc = pending_exc
+                    pending_exc = None
+                    item = gen.throw(exc)
+                else:
+                    item = gen.send(send_val)
             except StopIteration as stop:
                 return stop.value
             finally:
@@ -668,14 +674,8 @@ def _run_gen_with_ctx(gen, ctx_entry):
                 gen.close()
                 raise
             except BaseException as exc:
-                _ACTIVE_PG_CTX.append(ctx_entry)
-                try:
-                    item = gen.throw(exc)
-                except StopIteration as stop:
-                    return stop.value
-                finally:
-                    _ACTIVE_PG_CTX.pop()
-                send_val = yield item
+                pending_exc = exc
+                send_val = None
     finally:
         try:
             gen.close()
@@ -865,13 +865,17 @@ def install():
                 native_mod = get_native()
                 if native_mod is not None and hasattr(native_mod, "fast_shortest_path_gen"):
                     try:
+                        if maximum_iterations is None or (isinstance(maximum_iterations, float) and not math.isfinite(maximum_iterations)):
+                            max_iter_int = 1000000000
+                        else:
+                            max_iter_int = int(maximum_iterations)
                         it = native_mod.fast_shortest_path_gen(
                             sources,
                             is_destination_fn,
                             get_neighbors_fn,
                             cost_fn,
                             heuristic_fn,
-                            int(maximum_iterations),
+                            max_iter_int,
                             path_cls,
                         )
                         CONFIG.record_stat("graph_astar_native_calls", 1)

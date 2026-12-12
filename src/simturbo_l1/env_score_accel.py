@@ -13,6 +13,20 @@ from simturbo_l1.config import CONFIG
 _INSTALLED = False
 
 
+def _clone_env_score_result(res):
+    """浅拷贝返回元组中的可变 dict/list（mood_scores 与 contributions），防止调用方就地修改污染缓存。"""
+    if isinstance(res, tuple):
+        return tuple(
+            dict(x) if isinstance(x, dict) else (list(x) if isinstance(x, list) else x)
+            for x in res
+        )
+    if isinstance(res, dict):
+        return dict(res)
+    if isinstance(res, list):
+        return list(res)
+    return res
+
+
 def install():
     global _INSTALLED
     if _INSTALLED:
@@ -21,6 +35,17 @@ def install():
     import caches
     from broadcasters.environment_score.environment_score_component import EnvironmentScoreComponent
     _INSTALLED = True
+
+    gsi_archiver = None
+    try:
+        import broadcasters.environment_score.environment_score_component as esc_mod
+        gsi_archiver = getattr(esc_mod, "gsi_handlers", None)
+        if gsi_archiver is not None:
+            gsi_archiver = getattr(gsi_archiver, "environment_score_handlers", None)
+            if gsi_archiver is not None:
+                gsi_archiver = getattr(gsi_archiver, "archiver", None)
+    except Exception:
+        gsi_archiver = None
 
     orig_enabled = EnvironmentScoreComponent.is_mood_scoring_enabled
     orig_add = EnvironmentScoreComponent.add_state_environment_score
@@ -37,13 +62,12 @@ def install():
         cached = getattr(self, "_st_mood_enabled", None)
         if cached is not None:
             return cached
+        res = orig_enabled(self)
         try:
-            res = orig_enabled(self)
             self._st_mood_enabled = res
-            return res
         except Exception:
             CONFIG.record_error("env_score_accel")
-            return orig_enabled(self)
+        return res
 
     @functools.wraps(orig_add)
     def _wrapped_add_state(self, environment_score_state):
@@ -61,19 +85,28 @@ def install():
     def _fast_get_environment_score(self, sim=None, ignore_disabled_state=False):
         if not CONFIG.is_active("env_score_accel"):
             return orig_get(self, sim=sim, ignore_disabled_state=ignore_disabled_state)
+        if gsi_archiver is not None and getattr(gsi_archiver, "enabled", False):
+            return orig_get(self, sim=sim, ignore_disabled_state=ignore_disabled_state)
+
+        key = None
         try:
             gv = caches.global_cache_version
             key = (gv, id(sim) if sim is not None else 0, bool(ignore_disabled_state))
             cached = getattr(self, "_st_env_score_cache", None)
             if cached is not None and cached[0] == key:
                 CONFIG.record_stat("env_score_cache_hits", 1)
-                return cached[1]
-            res = orig_get(self, sim=sim, ignore_disabled_state=ignore_disabled_state)
-            self._st_env_score_cache = (key, res)
-            return res
+                return _clone_env_score_result(cached[1])
         except Exception:
             CONFIG.record_error("env_score_accel")
             return orig_get(self, sim=sim, ignore_disabled_state=ignore_disabled_state)
+
+        res = orig_get(self, sim=sim, ignore_disabled_state=ignore_disabled_state)
+        try:
+            if key is not None:
+                self._st_env_score_cache = (key, _clone_env_score_result(res))
+        except Exception:
+            CONFIG.record_error("env_score_accel")
+        return res
 
     _fast_is_mood_scoring_enabled._simturbo_env_accel = True
     EnvironmentScoreComponent.is_mood_scoring_enabled = _fast_is_mood_scoring_enabled

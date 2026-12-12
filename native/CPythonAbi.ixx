@@ -356,11 +356,20 @@ inline constexpr auto methVarargs { 0x0001 };
 /** @brief PyMethodDef 调用约定：无参数。 */
 inline constexpr auto methNoargs { 0x0004 };
 
-/** @brief PyTypeObject 默认标志位（CPython 3.7：Py_TPFLAGS_HAVE_STACKLESS_EXTENSION|Py_TPFLAGS_HAVE_VERSION_TAG）。 */
+/** @brief PyTypeObject 默认标志位（CPython 3.7：Py_TPFLAGS_HAVE_VERSION_TAG）。 */
 inline constexpr unsigned long tpFlagsDefault { (1UL << 18) };
+
+/** @brief PyTypeObject 循环 GC 标志位（CPython 3.7：Py_TPFLAGS_HAVE_GC）。 */
+inline constexpr unsigned long tpFlagsHaveGc { (1UL << 14) };
+
+/** @brief PyTypeObject 默认标志位 + 循环 GC 支持。 */
+inline constexpr unsigned long tpFlagsDefaultGc { tpFlagsDefault | tpFlagsHaveGc };
 
 /** @brief PyObject_GetBuffer 简易连续缓冲标志。 */
 inline constexpr auto pyBufSimple { 0 };
+
+/** @brief PyObject_GetBuffer 带格式描述符的缓冲标志（PyBUF_FORMAT）。 */
+inline constexpr auto pyBufFormat { 0x0004 };
 
 /** @brief PyObject_RichCompareBool 小于比较操作符（CPython 3.7 Py_LT）。 */
 inline constexpr auto pyLt { 0 };
@@ -378,6 +387,9 @@ extern "C"
     __declspec(dllimport) extern PyObjectPtr PyExc_ValueError;
     __declspec(dllimport) extern PyObjectPtr PyExc_RuntimeError;
     __declspec(dllimport) extern PyObjectPtr PyExc_AttributeError;
+    __declspec(dllimport) extern PyObjectPtr PyExc_KeyError;
+    __declspec(dllimport) extern PyTypeObject PyBaseObject_Type;
+    __declspec(dllimport) extern PyTypeObject PyType_Type;
     __declspec(dllimport) extern PyTypeObject PyList_Type;
     __declspec(dllimport) extern PyTypeObject PyTuple_Type;
     __declspec(dllimport) extern PyTypeObject PyDict_Type;
@@ -393,12 +405,16 @@ extern "C"
     __declspec(dllimport) auto PyType_GenericAlloc(PyTypePtr type, PySsize nitems) -> PyObjectPtr;
     __declspec(dllimport) auto PyObject_Free(RawPtr<void> ptr) -> void;
     __declspec(dllimport) auto PyObject_ClearWeakRefs(PyObjectPtr obj) -> void;
+    __declspec(dllimport) auto PyObject_GC_Track(RawPtr<void> op) -> void;
+    __declspec(dllimport) auto PyObject_GC_UnTrack(RawPtr<void> op) -> void;
+    __declspec(dllimport) auto PyObject_GC_Del(RawPtr<void> op) -> void;
 
     __declspec(dllimport) auto PyEval_SaveThread() -> PyThreadStatePtr;
     __declspec(dllimport) auto PyEval_RestoreThread(PyThreadStatePtr state) -> void;
 
     __declspec(dllimport) auto PyDict_New() -> PyObjectPtr;
     __declspec(dllimport) auto PyDict_GetItem(PyObjectPtr dict, PyObjectPtr key) -> PyObjectPtr;
+    __declspec(dllimport) auto PyDict_GetItemWithError(PyObjectPtr dict, PyObjectPtr key) -> PyObjectPtr;
     __declspec(dllimport) auto PyDict_GetItemString(PyObjectPtr dict, RawPtr<const char> key) -> PyObjectPtr;
     __declspec(dllimport) auto PyDict_SetItem(PyObjectPtr dict, PyObjectPtr key, PyObjectPtr val) -> int;
     __declspec(dllimport) auto PyDict_Clear(PyObjectPtr dict) -> void;
@@ -419,6 +435,8 @@ extern "C"
 
     __declspec(dllimport) auto PyLong_FromLongLong(long long val) -> PyObjectPtr;
     __declspec(dllimport) auto PyLong_AsLongLong(PyObjectPtr obj) -> long long;
+    __declspec(dllimport) auto PyLong_AsUnsignedLongLong(PyObjectPtr obj) -> unsigned long long;
+    __declspec(dllimport) auto PyLong_AsUnsignedLongLongMask(PyObjectPtr obj) -> unsigned long long;
     __declspec(dllimport) auto PyFloat_AsDouble(PyObjectPtr obj) -> double;
     __declspec(dllimport) auto PyFloat_FromDouble(double val) -> PyObjectPtr;
     __declspec(dllimport) auto PyUnicode_FromString(RawPtr<const char> str) -> PyObjectPtr;
@@ -451,7 +469,9 @@ extern "C"
     __declspec(dllimport) auto PyBuffer_Release(RawPtr<PyBuffer> view) -> void;
 
     __declspec(dllimport) auto PyMethod_New(PyObjectPtr func, PyObjectPtr self) -> PyObjectPtr;
+    __declspec(dllimport) auto PyCFunction_NewEx(RawPtr<PyMethodDef> ml, PyObjectPtr self, PyObjectPtr module) -> PyObjectPtr;
     __declspec(dllimport) auto PyWeakref_NewRef(PyObjectPtr ob, PyObjectPtr callback) -> PyObjectPtr;
+    __declspec(dllimport) auto PyWeakref_GetObject(PyObjectPtr ref) -> PyObjectPtr;
     __declspec(dllimport) auto PyModule_GetDict(PyObjectPtr mod) -> PyObjectPtr;
 
     __declspec(dllimport) auto PyArg_ParseTuple(PyObjectPtr args, RawPtr<const char> format, ...) -> int;
@@ -460,8 +480,44 @@ extern "C"
     __declspec(dllimport) auto PyErr_Occurred() -> PyObjectPtr;
     __declspec(dllimport) auto PyErr_ExceptionMatches(PyObjectPtr exc) -> int;
     __declspec(dllimport) auto PyErr_Clear() -> void;
+    __declspec(dllimport) auto PyErr_NoMemory() -> PyObjectPtr;
     __declspec(dllimport) auto PyErr_SetString(PyObjectPtr exc, RawPtr<const char> msg) -> void;
     __declspec(dllimport) auto PyErr_Format(PyObjectPtr exc, RawPtr<const char> format, ...) -> PyObjectPtr;
+}
+
+/**
+ * @brief 无溢出地从 Python 整数提取 64 位无符号整数（兼容 Sims 4 >= 2^63 的 FNV-64 ID 与负整数回退）。
+ * @param obj 输入 Python 对象。
+ * @param outVal 成功时写入的 uint64 值。
+ * @returns 提取成功返回 true（失败时已清除异常）。
+ */
+[[nodiscard]] inline auto TryExtractUint64(PyObjectPtr obj, std::uint64_t& outVal) noexcept -> bool
+{
+    if (obj == nullptr)
+        return false;
+    const auto uVal { PyLong_AsUnsignedLongLong(obj) };
+    if (uVal != static_cast<unsigned long long>(-1) || PyErr_Occurred() == nullptr)
+    {
+        outVal = static_cast<std::uint64_t>(uVal);
+        return true;
+    }
+    PyErr_Clear();
+    const auto sVal { PyLong_AsLongLong(obj) };
+    if (sVal != -1 || PyErr_Occurred() == nullptr)
+    {
+        outVal = static_cast<std::uint64_t>(sVal);
+        return true;
+    }
+    PyErr_Clear();
+    return false;
+}
+
+/**
+ * @brief 判断对象是否为 Python 类型对象（等价于 CPython PyType_Check）。
+ */
+[[nodiscard]] inline auto IsPyTypeObject(PyObjectPtr obj) noexcept -> bool
+{
+    return obj != nullptr && (obj->obType == &PyType_Type || PyType_IsSubtype(obj->obType, &PyType_Type) != 0);
 }
 
 /**
@@ -556,6 +612,16 @@ inline auto PyDecRef(PyObjectPtr obj) noexcept -> void
 }
 
 /**
+ * @brief 遵循 CPython Py_CLEAR 顺序（先置空再递减计数），防止析构回调重入导致二次释放。
+ * @param field 目标字段引用。
+ */
+inline auto PyClear(PyObjectPtr& field) noexcept -> void
+{
+    auto* old { std::exchange(field, nullptr) };
+    PyDecRef(old);
+}
+
+/**
  * @brief 返回带新增引用的 None 单例（用于 C-API 正常返回 None）。
  * @returns 拥有引用的 Py_None。
  */
@@ -602,8 +668,8 @@ public:
     {
         if (this != &other)
         {
-            PyDecRef(ptr);
-            ptr = std::exchange(other.ptr, nullptr);
+            auto* old { std::exchange(ptr, std::exchange(other.ptr, nullptr)) };
+            PyDecRef(old);
         }
         return *this;
     }
@@ -659,8 +725,8 @@ public:
      */
     auto Reset(PyObjectPtr next = nullptr) noexcept -> void
     {
-        PyDecRef(ptr);
-        ptr = next;
+        auto* old { std::exchange(ptr, next) };
+        PyDecRef(old);
     }
 
     /**
@@ -702,15 +768,25 @@ public:
      * @param exporter 支持 buffer protocol 的对象（如 array('d') / memoryview / bytes）。
      * @returns 成功返回 true。
      */
-    [[nodiscard]] auto Acquire(PyObjectPtr exporter) noexcept -> bool
+    [[nodiscard]] auto Acquire(PyObjectPtr exporter, int flags = pyBufSimple) noexcept -> bool
     {
         if (acquired)
         {
             PyBuffer_Release(&view);
             acquired = false;
         }
-        acquired = (PyObject_GetBuffer(exporter, &view, pyBufSimple) == 0);
+        acquired = (PyObject_GetBuffer(exporter, &view, flags) == 0);
         return acquired;
+    }
+
+    /** @brief 显式提前释放已获取的缓冲视图。 */
+    auto Release() noexcept -> void
+    {
+        if (acquired)
+        {
+            PyBuffer_Release(&view);
+            acquired = false;
+        }
     }
 
     /**

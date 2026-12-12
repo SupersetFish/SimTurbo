@@ -20,6 +20,7 @@ _PATCH_KEYS = set()
 _ACTIVE_MODE = "OFF"  # "OFF" | "PY" | "NATIVE"
 _IN_TOOLTIP_DEPTH = 0
 _MISSING = object()
+_KW_MARKER = object()
 
 # EA 热点模块前缀：覆盖游戏核心模块及自定义 key_fn @cached，安全快速
 _HOT_CACHED_MODULE_PREFIXES = (
@@ -46,27 +47,45 @@ def _make_fast_cached_test_wrapper_py(orig_fn, caches_mod):
     cache_get = cache.get
     cache_clear = cache.clear
     _tuple = tuple
+    _sorted = sorted
     _missing = _MISSING
+    _kw_marker = _KW_MARKER
     state = [caches_mod.global_cache_version]
 
     @functools.wraps(orig_fn)
-    def fast_wrapper(test, **kwargs):
+    def fast_wrapper(test, *args, **kwargs):
         if caches_mod.skip_cache:
-            return orig_fn(test, **kwargs)
+            return orig_fn(test, *args, **kwargs)
 
         gv = caches_mod.global_cache_version
-        if gv != state[0] or caches_mod.skip_cache_once:
+        if caches_mod.skip_cache_once:
+            caches_mod.skip_cache_once = False
+            cache_clear()
+            state[0] = gv
+            fast_wrapper.cache_version = gv
+        elif gv != state[0]:
             if test.qualifies_for_cache_clear():
-                caches_mod.skip_cache_once = False
                 cache_clear()
                 state[0] = gv
                 fast_wrapper.cache_version = gv
 
-        key = (test, _tuple(kwargs.items())) if kwargs else test
-        res = cache_get(key, _missing)
+        prefix = (test,) + args if args else test
+        if kwargs:
+            kw_items = _tuple(kwargs.items()) if len(kwargs) == 1 else _tuple(_sorted(kwargs.items()))
+            key = (prefix, _kw_marker, kw_items)
+        else:
+            key = prefix
+        try:
+            res = cache_get(key, _missing)
+        except TypeError:
+            return orig_fn(test, *args, **kwargs)
+
         if res is _missing:
-            res = orig_fn(test, **kwargs)
-            cache[key] = res
+            res = orig_fn(test, *args, **kwargs)
+            try:
+                cache[key] = res
+            except TypeError:
+                pass
         return res
 
     fast_wrapper.cache = cache
@@ -81,7 +100,9 @@ def _make_fast_cached_wrapper_py(orig_fn, caches_mod, maxsize=0, key_fn=None):
     cache_get = cache.get
     cache_clear = cache.clear
     _tuple = tuple
+    _sorted = sorted
     _missing = _MISSING
+    _kw_marker = _KW_MARKER
     state = [caches_mod.global_cache_version]
 
     @functools.wraps(orig_fn)
@@ -97,8 +118,11 @@ def _make_fast_cached_wrapper_py(orig_fn, caches_mod, maxsize=0, key_fn=None):
 
         if key_fn is not None:
             key = key_fn(*args, **kwargs)
+        elif kwargs:
+            kw_items = _tuple(kwargs.items()) if len(kwargs) == 1 else _tuple(_sorted(kwargs.items()))
+            key = (args, _kw_marker, kw_items)
         else:
-            key = (args, _tuple(kwargs.items())) if kwargs else args
+            key = args
         try:
             res = cache_get(key, _missing)
         except TypeError:
@@ -106,15 +130,16 @@ def _make_fast_cached_wrapper_py(orig_fn, caches_mod, maxsize=0, key_fn=None):
 
         if res is _missing:
             res = orig_fn(*args, **kwargs)
-            if maxsize and len(cache) >= maxsize:
-                try:
-                    del cache[next(iter(cache))]
-                except Exception:
-                    pass
             try:
                 cache[key] = res
             except TypeError:
-                pass
+                return res
+            if maxsize:
+                while len(cache) > maxsize:
+                    try:
+                        del cache[next(iter(cache))]
+                    except Exception:
+                        break
         return res
 
     fast_wrapper.cache = cache
@@ -179,6 +204,29 @@ def _inspect_standard_ea_cached(fn):
         return False, None, 0, None
 
 
+def _inspect_standard_ea_cached_test(fn, caches_mod):
+    """
+    安全检验 fn 是否为标准 @cached_test 包装器，避免意外覆写第三方 Mod 用 @functools.wraps 外挂的拦截钩子。
+    返回 (is_match, orig_fn)。
+    """
+    if getattr(fn, "_simturbo_l1_fast_test", False) or getattr(fn, "_simturbo_hotpath_owned", False):
+        return False, None
+    if not (hasattr(fn, "cache") and hasattr(fn, "cache_version") and hasattr(fn, "__wrapped__")):
+        return False, None
+    code = getattr(fn, "__code__", None)
+    closure = getattr(fn, "__closure__", None)
+    if code is None or not closure:
+        return False, None
+    # 校验闭包自由变量是否与 caches.cached_test 自身一致（过滤掉外层第三方 Mod 包装）
+    caches_file = getattr(caches_mod, "__file__", None)
+    if caches_file and getattr(code, "co_filename", None):
+        if code.co_filename.replace("\\", "/").lower() != str(caches_file).replace("\\", "/").lower():
+            return False, None
+    if code.co_freevars != ("fn", "wrapper") and not set(code.co_freevars).issubset({"fn", "wrapper", "cache", "caches", "debug_cache"}):
+        return False, None
+    return True, fn.__wrapped__
+
+
 def _discover_patch_targets():
     """发现所有可安全升级的 BaseTest @cached_test 与核心热模块 @cached（含 key_fn）目标。"""
     import caches
@@ -190,12 +238,13 @@ def _discover_patch_targets():
         if key in _PATCH_KEYS:
             continue
         raw_call = cls.__dict__.get("__call__")
-        if raw_call is None or getattr(raw_call, "_simturbo_l1_fast_test", False):
+        if raw_call is None:
             continue
-        if not (hasattr(raw_call, "cache") and hasattr(raw_call, "cache_version") and hasattr(raw_call, "__wrapped__")):
+        ok, orig_fn = _inspect_standard_ea_cached_test(raw_call, caches)
+        if not ok:
             continue
         _PATCH_KEYS.add(key)
-        _PATCH_TARGETS.append((cls, "__call__", raw_call, False, False, raw_call.__wrapped__, "test", 0, None))
+        _PATCH_TARGETS.append((cls, "__call__", raw_call, False, False, orig_fn, "test", 0, None))
 
     # 2. 核心热模块中已加载的普通与自定义 key_fn @cached（caches.py:133）
     all_cached_ids = {id(f) for f in list(caches.all_cached_functions)}

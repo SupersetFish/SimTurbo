@@ -101,14 +101,23 @@ struct DispatchInternedAttrs
         return PyBool_FromLong(1);
     }
 
-    std::vector<PyRef> heapSnap {};
-    heapSnap.reserve(static_cast<std::size_t>(n));
+    // 超过 16 项使用 PyTuple 做异常安全快照，杜绝 noexcept 内 C++ std::vector 堆分配终止进程
+    auto heapSnap { PyRef::Adopt(PyTuple_New(n)) };
+    if (!heapSnap)
+        return nullptr;
     for (PySsize i {}; i < n; ++i)
-        heapSnap.push_back(PyRef::Borrow(PyList_GetItem(listObj, i)));
-
-    for (const auto& fnRef : heapSnap)
     {
-        auto resRef { PyRef::Adopt(PyObject_Call(fnRef.Get(), args, kwargs)) };
+        auto* item { PyList_GetItem(listObj, i) };
+        if (item == nullptr)
+            return nullptr;
+        PyIncRef(item);
+        PyTuple_SetItem(heapSnap.Get(), i, item);
+    }
+
+    for (PySsize i {}; i < n; ++i)
+    {
+        auto* fnPtr { PyTuple_GetItem(heapSnap.Get(), i) };
+        auto resRef { PyRef::Adopt(PyObject_Call(fnPtr, args, kwargs)) };
         if (!resRef)
             return nullptr;
         const auto truth { PyObject_IsTrue(resRef.Get()) };
@@ -158,8 +167,7 @@ struct BoundTestListPool
 inline auto FastBoundTestListDealloc(PyObjectPtr rawSelf) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastBoundTestListObject>>(rawSelf) };
-    PyDecRef(self->targetList);
-    self->targetList = nullptr;
+    PyClear(self->targetList);
 
     auto& pool { GetBoundTestListPool() };
     if (pool.count < BoundTestListPool::capacity)
@@ -318,11 +326,22 @@ inline PyGetSetDef fastTestListDescrGetSet[] {
     if (!keyMapsRef || !keyTypeRef || !valuesRef || !unsetRef)
         return nullptr;
 
-    auto* keyMap { PyDict_GetItem(keyMapsRef.Get(), keyTypeRef.Get()) };
+    if (PyType_IsSubtype(keyMapsRef.Get()->obType, &PyDict_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "enumdict._key_maps must be a dict.");
+        return nullptr;
+    }
+
+    auto* keyMap { PyDict_GetItemWithError(keyMapsRef.Get(), keyTypeRef.Get()) };
     if (keyMap == nullptr)
     {
         if (PyErr_Occurred() == nullptr)
-            PyErr_SetString(PyExc_ValueError, "enumdict _key_type not found in _key_maps.");
+            PyErr_SetString(PyExc_KeyError, "enumdict _key_type not found in _key_maps.");
+        return nullptr;
+    }
+    if (PyType_IsSubtype(keyMap->obType, &PyDict_Type) == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "enumdict key map entry must be a dict.");
         return nullptr;
     }
 
@@ -462,9 +481,9 @@ struct FastAttrPropertyObject
 inline auto FastAttrPropertyDealloc(PyObjectPtr rawSelf) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastAttrPropertyObject>>(rawSelf) };
-    PyDecRef(self->attrName);
-    PyDecRef(self->origGetter);
-    PyDecRef(self->origSetter);
+    PyClear(self->attrName);
+    PyClear(self->origGetter);
+    PyClear(self->origSetter);
     PyObject_Free(rawSelf);
 }
 
@@ -572,13 +591,20 @@ struct FastChainedAttrDescrObject
     PyObjectPtr origGetter;
 };
 
+/** @brief 只读数据描述符通用写入/删除拒绝回调（保留原 @property 数据描述符语义）。 */
+inline auto FastReadOnlyDescrSet(PyObjectPtr, PyObjectPtr, PyObjectPtr value) noexcept -> int
+{
+    PyErr_SetString(PyExc_AttributeError, value == nullptr ? "can't delete attribute" : "can't set attribute");
+    return -1;
+}
+
 /** @brief FastChainedAttrDescr 析构函数。 */
 inline auto FastChainedAttrDescrDealloc(PyObjectPtr rawSelf) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastChainedAttrDescrObject>>(rawSelf) };
-    PyDecRef(self->attrFirst);
-    PyDecRef(self->attrSecond);
-    PyDecRef(self->origGetter);
+    PyClear(self->attrFirst);
+    PyClear(self->attrSecond);
+    PyClear(self->origGetter);
     PyObject_Free(rawSelf);
 }
 
@@ -621,7 +647,8 @@ inline auto FastChainedAttrDescrDealloc(PyObjectPtr rawSelf) noexcept -> void
         .tpDealloc = &FastChainedAttrDescrDealloc,
         .tpFlags = tpFlagsDefault,
         .tpDoc = "BBXY C++23 zero-frame two-hop attribute descriptor with safe fallback.",
-        .tpDescrGet = &FastChainedAttrDescrGet
+        .tpDescrGet = &FastChainedAttrDescrGet,
+        .tpDescrSet = &FastReadOnlyDescrSet
     };
     return &typeObj;
 }
@@ -876,12 +903,12 @@ struct FastSimEnumDescrObject
 inline auto FastSimEnumDescrDealloc(PyObjectPtr rawSelf) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastSimEnumDescrObject>>(rawSelf) };
-    PyDecRef(self->attrSimInfo);
-    PyDecRef(self->attrBase);
-    PyDecRef(self->attrField);
-    PyDecRef(self->origGetter);
+    PyClear(self->attrSimInfo);
+    PyClear(self->attrBase);
+    PyClear(self->attrField);
+    PyClear(self->origGetter);
     for (std::size_t i {}; i < enumLutSize; ++i)
-        PyDecRef(self->lut[i]);
+        PyClear(self->lut[i]);
     PyObject_Free(rawSelf);
 }
 
@@ -924,7 +951,8 @@ inline auto FastSimEnumDescrDealloc(PyObjectPtr rawSelf) noexcept -> void
         .tpDealloc = &FastSimEnumDescrDealloc,
         .tpFlags = tpFlagsDefault,
         .tpDoc = "BBXY C++23 3-hop O(1) enum LUT descriptor for HasSimInfoBasicMixin.age.",
-        .tpDescrGet = &FastSimEnumDescrGet
+        .tpDescrGet = &FastSimEnumDescrGet,
+        .tpDescrSet = &FastReadOnlyDescrSet
     };
     return &typeObj;
 }
@@ -989,9 +1017,9 @@ struct FastCompoundTestListRunDescrObject
 inline auto FastCompoundTestListRunDealloc(PyObjectPtr rawSelf) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastCompoundTestListRunDescrObject>>(rawSelf) };
-    PyDecRef(self->testResultTrue);
-    PyDecRef(self->testResultCls);
-    PyDecRef(self->origRunTests);
+    PyClear(self->testResultTrue);
+    PyClear(self->testResultCls);
+    PyClear(self->origRunTests);
     PyObject_Free(rawSelf);
 }
 
@@ -1079,29 +1107,35 @@ inline auto FastCompoundTestListRunDealloc(PyObjectPtr rawSelf) noexcept -> void
         }
     };
 
+    auto ranAny { false };
+
     if (groupObj->obType == &PyList_Type)
     {
-        const auto m { PyList_Size(groupObj) };
-        for (PySsize j {}; j < m; ++j)
+        for (PySsize j {}; j < PyList_Size(groupObj); ++j)
         {
-            auto testRef { PyRef::Borrow(PyList_GetItem(groupObj, j)) };
+            auto* rawTest { PyList_GetItem(groupObj, j) };
+            if (rawTest == nullptr)
+                return -1;
+            ranAny = true;
+            auto testRef { PyRef::Borrow(rawTest) };
             const auto st { evalOne(testRef.Get()) };
             if (st <= 0)
                 return st;
         }
-        return 1;
+        return ranAny ? 1 : FastTestResultIsTrue(outResult.Get(), trTrue, trType, attrs.attrResult);
     }
     if (groupObj->obType == &PyTuple_Type)
     {
         const auto m { PyTuple_Size(groupObj) };
         for (PySsize j {}; j < m; ++j)
         {
+            ranAny = true;
             auto testRef { PyRef::Borrow(PyTuple_GetItem(groupObj, j)) };
             const auto st { evalOne(testRef.Get()) };
             if (st <= 0)
                 return st;
         }
-        return 1;
+        return ranAny ? 1 : FastTestResultIsTrue(outResult.Get(), trTrue, trType, attrs.attrResult);
     }
 
     auto iterRef { PyRef::Adopt(PyObject_GetIter(groupObj)) };
@@ -1111,7 +1145,12 @@ inline auto FastCompoundTestListRunDealloc(PyObjectPtr rawSelf) noexcept -> void
     {
         auto testRef { PyRef::Adopt(PyIter_Next(iterRef.Get())) };
         if (!testRef)
-            return PyErr_Occurred() != nullptr ? -1 : 1;
+        {
+            if (PyErr_Occurred() != nullptr)
+                return -1;
+            return ranAny ? 1 : FastTestResultIsTrue(outResult.Get(), trTrue, trType, attrs.attrResult);
+        }
+        ranAny = true;
         const auto st { evalOne(testRef.Get()) };
         if (st <= 0)
             return st;
@@ -1166,25 +1205,40 @@ inline auto FastCompoundTestListRunDealloc(PyObjectPtr rawSelf) noexcept -> void
     if (kwargs != nullptr && PyDict_Size(kwargs) > 0)
     {
         PySsize recognized {};
+        auto dupArg { false };
         if (auto* kwSkip { PyDict_GetItemString(kwargs, "skip_safe_tests") }; kwSkip != nullptr)
         {
-            const auto t { PyObject_IsTrue(kwSkip) };
-            if (t < 0)
-                return nullptr;
-            skipSafe = (t != 0);
-            ++recognized;
+            if (argc >= 2)
+            {
+                dupArg = true;
+            }
+            else
+            {
+                const auto t { PyObject_IsTrue(kwSkip) };
+                if (t < 0)
+                    return nullptr;
+                skipSafe = (t != 0);
+                ++recognized;
+            }
         }
         if (auto* kwTip { PyDict_GetItemString(kwargs, "search_for_tooltip") }; kwTip != nullptr)
         {
-            const auto t { PyObject_IsTrue(kwTip) };
-            if (t < 0)
-                return nullptr;
-            searchTooltip = (t != 0);
-            ++recognized;
+            if (argc >= 3)
+            {
+                dupArg = true;
+            }
+            else
+            {
+                const auto t { PyObject_IsTrue(kwTip) };
+                if (t < 0)
+                    return nullptr;
+                searchTooltip = (t != 0);
+                ++recognized;
+            }
         }
-        if (recognized != PyDict_Size(kwargs))
+        if (dupArg || recognized != PyDict_Size(kwargs))
         {
-            // 存在未识别关键字参数时交给原版抛出精准 TypeError 或子类行为
+            // 存在重复或未识别关键字参数时交给原版抛出精准 TypeError 或子类行为
             auto fullArgs { PyRef::Adopt(PyTuple_New(argc + 1)) };
             if (!fullArgs)
                 return nullptr;
@@ -1219,26 +1273,21 @@ inline auto FastCompoundTestListRunDealloc(PyObjectPtr rawSelf) noexcept -> void
     // 热路径：search_for_tooltip == False，严格对齐 EA 字节码（外层 OR、内层 AND）
     auto resultRef { PyRef::Borrow(descr->testResultTrue) };
 
-    if (listObj->obType == &PyList_Type || PyList_Size(listObj) >= 0)
+    if (PyType_IsSubtype(listObj->obType, &PyList_Type) != 0)
     {
-        const auto n { PyList_Size(listObj) };
-        if (n < 0)
+        for (PySsize i {}; i < PyList_Size(listObj); ++i)
         {
-            PyErr_Clear();
+            auto* rawGroup { PyList_GetItem(listObj, i) };
+            if (rawGroup == nullptr)
+                return nullptr;
+            auto groupRef { PyRef::Borrow(rawGroup) };
+            const auto st { RunSingleTestGroupFast(groupRef.Get(), resolver, skipSafe, descr, resultRef) };
+            if (st < 0)
+                return nullptr;
+            if (st > 0)
+                return resultRef.Release();
         }
-        else
-        {
-            for (PySsize i {}; i < n; ++i)
-            {
-                auto groupRef { PyRef::Borrow(PyList_GetItem(listObj, i)) };
-                const auto st { RunSingleTestGroupFast(groupRef.Get(), resolver, skipSafe, descr, resultRef) };
-                if (st < 0)
-                    return nullptr;
-                if (st > 0)
-                    return resultRef.Release();
-            }
-            return resultRef.Release();
-        }
+        return resultRef.Release();
     }
 
     auto iterRef { PyRef::Adopt(PyObject_GetIter(listObj)) };
@@ -1290,10 +1339,10 @@ struct BoundCompoundRunPool
 inline auto FastBoundCompoundRunDealloc(PyObjectPtr rawSelf) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastBoundCompoundRunObject>>(rawSelf) };
-    PyDecRef(self->targetList);
-    PyDecRef(reinterpret_cast<PyObjectPtr>(self->descr));
-    self->targetList = nullptr;
+    PyClear(self->targetList);
+    auto* descrObj { reinterpret_cast<PyObjectPtr>(self->descr) };
     self->descr = nullptr;
+    PyDecRef(descrObj);
 
     auto& pool { GetBoundCompoundRunPool() };
     if (pool.count < BoundCompoundRunPool::capacity)

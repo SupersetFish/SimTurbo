@@ -1,9 +1,12 @@
 module;
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <unordered_map>
+#include <vector>
 
 export module BBXY.SimTurbo.FastAopPipeline;
 
@@ -78,6 +81,12 @@ struct AopPipelineAttrs
     PyObjectPtr attrShowPostureIcon {};
     /** @brief "_kwargs" */
     PyObjectPtr attrKwargs {};
+    /** @brief "__init__" */
+    PyObjectPtr attrInit {};
+    /** @brief "liabilities" */
+    PyObjectPtr attrLiabilitiesKw {};
+    /** @brief "target" */
+    PyObjectPtr attrTargetKw {};
     /** @brief 复用的全局整数 0。 */
     PyObjectPtr intZero {};
     /** @brief 复用的全局整数 1。 */
@@ -128,6 +137,9 @@ struct AopPipelineAttrs
         attrs.attrSkipTestExec = PyUnicode_InternFromString("skip_test_on_execute");
         attrs.attrShowPostureIcon = PyUnicode_InternFromString("show_posture_incompatible_icon");
         attrs.attrKwargs = PyUnicode_InternFromString("_kwargs");
+        attrs.attrInit = PyUnicode_InternFromString("__init__");
+        attrs.attrLiabilitiesKw = PyUnicode_InternFromString("liabilities");
+        attrs.attrTargetKw = PyUnicode_InternFromString("target");
         attrs.intZero = PyLong_FromLongLong(0);
         attrs.intOne = PyLong_FromLongLong(1);
         attrs.emptyTuple = PyTuple_New(0);
@@ -136,7 +148,7 @@ struct AopPipelineAttrs
     return attrs;
 }
 
-/** @brief 模拟 EA UniqueIdGenerator(max_num=MAX_UINT16) 的原生 uint16 单调递增 ID 生成器。 */
+/** @brief 统一单调递增的 uint16 AOP ID 计数器（由 Python 与 C++ 共享，杜绝与 EA 原生成器碰撞）。 */
 inline std::uint32_t nextAopIdCounter { 1 };
 
 /**
@@ -148,6 +160,27 @@ inline std::uint32_t nextAopIdCounter { 1 };
     const auto id { nextAopIdCounter };
     nextAopIdCounter = (id >= 65535U) ? 1U : (id + 1U);
     return PyLong_FromLongLong(static_cast<long long>(id));
+}
+
+/**
+ * @brief 将原生 AOP ID 计数器与 EA 原 UniqueIdGenerator 同步。
+ * @param nextVal 下一个待分配的 ID（1..65535，越界时归一化到 1..65535）。
+ */
+inline auto SyncAopIdCounter(std::uint32_t nextVal) noexcept -> void
+{
+    if (nextVal == 0U || nextVal > 65535U)
+        nextAopIdCounter = 1U;
+    else
+        nextAopIdCounter = nextVal;
+}
+
+/**
+ * @brief 读取当前原生 AOP ID 计数器下一个待分配值（供停用还原时回写 EA 原生成器）。
+ * @returns 1..65535 范围内的当前计数值。
+ */
+[[nodiscard]] inline auto GetAopIdCounter() noexcept -> std::uint32_t
+{
+    return nextAopIdCounter;
 }
 
 // ============================================================================
@@ -178,8 +211,7 @@ inline std::size_t singleIterPoolCount {};
 auto SingleItemIterDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<SingleItemIterObject>>(selfObj) };
-    PyDecRef(self->item);
-    self->item = nullptr;
+    PyClear(self->item);
     if (singleIterPoolCount < singleIterPoolCap)
     {
         singleIterPool[singleIterPoolCount++] = self;
@@ -442,10 +474,19 @@ struct FastPotentialInterObject
     PyObjectPtr origGenAopFn;
     /** @brief 安全无参 BaseObject.ref 函数（可为 nullptr）。 */
     PyObjectPtr fastBaseRef;
+    /** @brief 原版 AffordanceObjectPair.__init__（用于感知外部 Mod 是否覆写 __init__，可为 nullptr）。 */
+    PyObjectPtr origAopInit;
+};
+
+/** @brief 带 tp_version_tag 校验的 generate_aop 缓存项，自动感知运行期热补丁与类回收。 */
+struct StockGenAopEntry
+{
+    unsigned int versionTag {};
+    bool isStock {};
 };
 
 /** @brief 缓存每个 SuperInteraction 子类是否使用原版 generate_aop（O(1) 判定覆写）。 */
-inline std::unordered_map<PyObjectPtr, bool> stockGenAopCache {};
+inline std::unordered_map<PyObjectPtr, StockGenAopEntry> stockGenAopCache {};
 
 /**
  * @brief 检测指定互动类是否直接使用 EA 原版 SuperInteraction.generate_aop。
@@ -457,8 +498,14 @@ inline std::unordered_map<PyObjectPtr, bool> stockGenAopCache {};
 {
     if (origGenAopFn == nullptr)
         return false;
-    if (const auto it { stockGenAopCache.find(clsObj) }; it != stockGenAopCache.end())
-        return it->second;
+
+    const auto isType { IsPyTypeObject(clsObj) };
+    const auto verTag { isType ? reinterpret_cast<PyTypePtr>(clsObj)->tpVersionTag : 0U };
+    if (verTag != 0U)
+    {
+        if (const auto it { stockGenAopCache.find(clsObj) }; it != stockGenAopCache.end() && it->second.versionTag == verTag)
+            return it->second.isStock;
+    }
 
     auto genMethod { PyRef::Adopt(PyObject_GetAttr(clsObj, GetAopAttrs().attrGenerateAop)) };
     auto isStock { false };
@@ -482,9 +529,18 @@ inline std::unordered_map<PyObjectPtr, bool> stockGenAopCache {};
         PyErr_Clear();
     }
 
-    if (stockGenAopCache.size() >= 8192)
-        stockGenAopCache.clear();
-    stockGenAopCache.emplace(clsObj, isStock);
+    if (verTag != 0U)
+    {
+        try
+        {
+            if (stockGenAopCache.size() >= 8192)
+                stockGenAopCache.clear();
+            stockGenAopCache[clsObj] = StockGenAopEntry { verTag, isStock };
+        }
+        catch (const std::bad_alloc&)
+        {
+        }
+    }
     return isStock;
 }
 
@@ -516,12 +572,9 @@ inline std::size_t aopBoundPoolCount {};
 auto AopBoundMethodDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<AopBoundMethodObject>>(selfObj) };
-    PyDecRef(self->descr);
-    PyDecRef(self->primary);
-    PyDecRef(self->secondary);
-    self->descr = nullptr;
-    self->primary = nullptr;
-    self->secondary = nullptr;
+    PyClear(self->descr);
+    PyClear(self->primary);
+    PyClear(self->secondary);
     self->execFn = nullptr;
     if (aopBoundPoolCount < aopBoundPoolCap)
     {
@@ -700,16 +753,35 @@ inline PyTypeObject AopBoundMethodType {
         }
     }
 
-    // 4. 零帧直接构造 AffordanceObjectPair（若子类覆写了 generate_aop 则透传其覆写方法）
+    // 4. 零帧直接构造 AffordanceObjectPair（若子类覆写 generate_aop 或外部 Mod 替换了 __init__ 则安全透传）
     if (UsesStockGenerateAop(clsObj, descr->origGenAopFn))
     {
-        // 检查 kwargs 是否包含 __init__ 显式命名参数（极少见：liabilities/skip_safe_tests/skip_test_on_execute）
-        auto hasInitKw { false };
-        if (kwargs != nullptr && PyDict_Size(kwargs) > 0)
+        auto aopInitStock { true };
+        if (descr->origAopInit != nullptr)
+        {
+            auto curInitRef { PyRef::Adopt(PyObject_GetAttr(reinterpret_cast<PyObjectPtr>(descr->aopType), attrs.attrInit)) };
+            if (!curInitRef)
+            {
+                PyErr_Clear();
+                aopInitStock = false;
+            }
+            else
+            {
+                aopInitStock = (curInitRef.Get() == descr->origAopInit);
+            }
+        }
+
+        // 检查 kwargs 是否包含 AffordanceObjectPair.__init__ 的显式位置/命名参数
+        auto hasInitKw { !aopInitStock };
+        if (!hasInitKw && kwargs != nullptr && PyDict_Size(kwargs) > 0)
         {
             hasInitKw = (PyDict_GetItem(kwargs, attrs.attrSkipSafeTests) != nullptr
                 || PyDict_GetItem(kwargs, attrs.attrSkipTestExec) != nullptr
-                || PyDict_GetItemString(kwargs, "liabilities") != nullptr);
+                || PyDict_GetItem(kwargs, attrs.attrLiabilitiesKw) != nullptr
+                || PyDict_GetItem(kwargs, attrs.attrAffordance) != nullptr
+                || PyDict_GetItem(kwargs, attrs.attrTargetKw) != nullptr
+                || PyDict_GetItem(kwargs, attrs.attrSuperAffordance) != nullptr
+                || PyDict_GetItem(kwargs, attrs.attrSuperInteraction) != nullptr);
         }
         if (!hasInitKw)
         {
@@ -749,11 +821,14 @@ inline PyTypeObject AopBoundMethodType {
 auto FastPotentialInterDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastPotentialInterObject>>(selfObj) };
-    PyDecRef(reinterpret_cast<PyObjectPtr>(self->aopType));
-    PyDecRef(self->sourceAutonomy);
-    PyDecRef(self->origPotFn);
-    PyDecRef(self->origGenAopFn);
-    PyDecRef(self->fastBaseRef);
+    auto* aopTypeObj { reinterpret_cast<PyObjectPtr>(self->aopType) };
+    self->aopType = nullptr;
+    PyDecRef(aopTypeObj);
+    PyClear(self->sourceAutonomy);
+    PyClear(self->origPotFn);
+    PyClear(self->origGenAopFn);
+    PyClear(self->fastBaseRef);
+    PyClear(self->origAopInit);
     PyObject_Free(selfObj);
 }
 
@@ -841,47 +916,86 @@ inline auto ClearStaticSaCache() noexcept -> void
 }
 
 /**
+ * @brief 检查互动类 sa 是否覆写了自定义 is_affordance_available。
+ * @param sa 互动类或对象。
+ * @param expectedAvailFn 已知安全的原生/原版 is_affordance_available（可为 nullptr）。
+ * @returns 1=标准未覆写（可安全走 debug/cheat 静态过滤），0=自定义覆写，-1=出错。
+ */
+[[nodiscard]] inline auto UsesStockIsAffordanceAvailable(PyObjectPtr sa, PyObjectPtr expectedAvailFn) noexcept -> int
+{
+    if (expectedAvailFn == nullptr)
+        return 1;
+    const auto& attrs { GetAopAttrs() };
+    auto availAttr { PyRef::Adopt(PyObject_GetAttr(sa, attrs.attrIsAffAvail)) };
+    if (!availAttr)
+        return -1;
+    if (availAttr.Get() == expectedAvailFn)
+        return 1;
+    auto fnRef { PyRef::Adopt(PyObject_GetAttr(availAttr.Get(), attrs.attrFunc)) };
+    if (fnRef)
+        return (fnRef.Get() == expectedAvailFn) ? 1 : 0;
+    PyErr_Clear();
+    return 0;
+}
+
+/**
  * @brief 获取（或首次构建）静态 _super_affordances 的常规非 debug/非 cheat 过滤元组。
  * @param rawTuple 对象类的 _super_affordances 元组。
- * @returns 借用指针（缓存持有强引用），异常返回 nullptr。
+ * @param expectedAvailFn 已知标准 is_affordance_available（若检测到自定义覆写则置 outHasCustomAvail=true 并放弃缓存）。
+ * @param outHasCustomAvail 输出是否包含覆写了 is_affordance_available 的互动。
+ * @returns 拥有引用的过滤元组（调用方释放），异常或需回退时返回空 PyRef。
  */
-[[nodiscard]] inline auto GetOrBuildFilteredStaticSa(PyObjectPtr rawTuple) noexcept -> PyObjectPtr
+[[nodiscard]] inline auto GetOrBuildFilteredStaticSa(
+    PyObjectPtr rawTuple,
+    PyObjectPtr expectedAvailFn,
+    bool& outHasCustomAvail
+) noexcept -> PyRef
 {
+    outHasCustomAvail = false;
     if (const auto it { staticSaCache.find(rawTuple) }; it != staticSaCache.end())
-        return it->second.filteredTuple;
+        return PyRef::Borrow(it->second.filteredTuple);
 
     const auto& attrs { GetAopAttrs() };
     const auto n { PyTuple_Size(rawTuple) };
     if (n < 0)
-        return nullptr;
+        return {};
 
     auto keepList { PyRef::Adopt(PyList_New(0)) };
     if (!keepList)
-        return nullptr;
+        return {};
 
     for (PySsize i {}; i < n; ++i)
     {
         auto* sa { PyTuple_GetItem(rawTuple, i) };
+        const auto stockAvail { UsesStockIsAffordanceAvailable(sa, expectedAvailFn) };
+        if (stockAvail < 0)
+            return {};
+        if (stockAvail == 0)
+        {
+            outHasCustomAvail = true;
+            return {};
+        }
+
         auto dbgRef { PyRef::Adopt(PyObject_GetAttr(sa, attrs.attrDebug)) };
         if (!dbgRef)
-            return nullptr;
+            return {};
         const auto dTrue { PyObject_IsTrue(dbgRef.Get()) };
         if (dTrue < 0)
-            return nullptr;
+            return {};
         if (dTrue != 0)
             continue;
 
         auto chRef { PyRef::Adopt(PyObject_GetAttr(sa, attrs.attrCheat)) };
         if (!chRef)
-            return nullptr;
+            return {};
         const auto cTrue { PyObject_IsTrue(chRef.Get()) };
         if (cTrue < 0)
-            return nullptr;
+            return {};
         if (cTrue != 0)
             continue;
 
         if (PyList_Append(keepList.Get(), sa) != 0)
-            return nullptr;
+            return {};
     }
 
     const auto kept { PyList_Size(keepList.Get()) };
@@ -895,7 +1009,7 @@ inline auto ClearStaticSaCache() noexcept -> void
     {
         outTuple = PyRef::Adopt(PyTuple_New(kept));
         if (!outTuple)
-            return nullptr;
+            return {};
         for (PySsize i {}; i < kept; ++i)
         {
             auto* sa { PyList_GetItem(keepList.Get(), i) };
@@ -904,13 +1018,25 @@ inline auto ClearStaticSaCache() noexcept -> void
         }
     }
 
-    if (staticSaCache.size() >= 4096)
-        ClearStaticSaCache();
+    try
+    {
+        if (staticSaCache.size() >= 4096)
+            ClearStaticSaCache();
 
-    PyIncRef(rawTuple);
-    auto* cachedFiltered { outTuple.Release() };
-    staticSaCache.emplace(rawTuple, StaticSaCacheEntry { rawTuple, cachedFiltered });
-    return cachedFiltered;
+        auto [it, inserted] { staticSaCache.emplace(rawTuple, StaticSaCacheEntry { nullptr, nullptr }) };
+        if (inserted)
+        {
+            PyIncRef(rawTuple);
+            auto* filteredOwned { outTuple.Get() };
+            PyIncRef(filteredOwned);
+            it->second.rawTuple = rawTuple;
+            it->second.filteredTuple = filteredOwned;
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    return outTuple;
 }
 
 /**
@@ -928,6 +1054,8 @@ struct FastSuperAffIterObject
     PyObjectPtr context;
     /** @brief 当前活跃子迭代器（Stage 1 component_sa / Stage 2 behavior_sa）。 */
     PyObjectPtr subIter;
+    /** @brief 已知标准 is_affordance_available 指针（可为 nullptr）。 */
+    PyObjectPtr expectedAvailFn;
     /** @brief 静态元组当前下标。 */
     PySsize staticIdx;
     /** @brief 静态元组长度。 */
@@ -940,10 +1068,11 @@ struct FastSuperAffIterObject
 auto FastSuperAffIterDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastSuperAffIterObject>>(selfObj) };
-    PyDecRef(self->staticTuple);
-    PyDecRef(self->inst);
-    PyDecRef(self->context);
-    PyDecRef(self->subIter);
+    PyClear(self->staticTuple);
+    PyClear(self->inst);
+    PyClear(self->context);
+    PyClear(self->subIter);
+    PyClear(self->expectedAvailFn);
     PyObject_Free(selfObj);
 }
 
@@ -1018,6 +1147,50 @@ auto FastSuperAffIterDealloc(PyObjectPtr selfObj) noexcept -> void
                     }
                     break;
                 }
+                // 若组件互动覆写了自定义 is_affordance_available 则如实调用；否则走零帧 debug/cheat 快路径
+                const auto stockAvail { UsesStockIsAffordanceAvailable(saRef.Get(), self->expectedAvailFn) };
+                if (stockAvail < 0)
+                {
+                    self->stage = 3;
+                    return nullptr;
+                }
+                if (stockAvail == 0)
+                {
+                    auto availFn { PyRef::Adopt(PyObject_GetAttr(saRef.Get(), attrs.attrIsAffAvail)) };
+                    if (!availFn)
+                    {
+                        self->stage = 3;
+                        return nullptr;
+                    }
+                    auto kwDict { PyRef::Adopt(PyDict_New()) };
+                    if (!kwDict)
+                    {
+                        self->stage = 3;
+                        return nullptr;
+                    }
+                    auto* ctxVal { self->context != nullptr ? self->context : PyNone() };
+                    if (PyDict_SetItem(kwDict.Get(), attrs.attrContext, ctxVal) != 0)
+                    {
+                        self->stage = 3;
+                        return nullptr;
+                    }
+                    auto okRef { PyRef::Adopt(PyObject_Call(availFn.Get(), attrs.emptyTuple, kwDict.Get())) };
+                    if (!okRef)
+                    {
+                        self->stage = 3;
+                        return nullptr;
+                    }
+                    const auto okTruth { PyObject_IsTrue(okRef.Get()) };
+                    if (okTruth < 0)
+                    {
+                        self->stage = 3;
+                        return nullptr;
+                    }
+                    if (okTruth == 0)
+                        continue;
+                    return saRef.Release();
+                }
+
                 // 常规模式（非 shift）直接检 debug/cheat（避免进 is_affordance_available 帧）
                 auto dbgRef { PyRef::Adopt(PyObject_GetAttr(saRef.Get(), attrs.attrDebug)) };
                 if (!dbgRef)
@@ -1051,8 +1224,7 @@ auto FastSuperAffIterDealloc(PyObjectPtr selfObj) noexcept -> void
                 return saRef.Release();
             }
 
-            PyDecRef(self->subIter);
-            self->subIter = nullptr;
+            PyClear(self->subIter);
 
             // 进入 Stage 2: inst._potential_behavior_affordances_gen(context)
             auto behMethod { PyRef::Adopt(PyObject_GetAttr(self->inst, attrs.attrPotBehGen)) };
@@ -1122,8 +1294,10 @@ struct FastSuperAffDescrObject
 {
     /** @brief CPython 标准对象头。 */
     PyObject obBase;
-    /** @brief 原版 ScriptObject.super_affordances 底层函数（shift_held 时无损回退）。 */
+    /** @brief 原版 ScriptObject.super_affordances 底层函数（shift_held 或自定义 avail 时无损回退）。 */
     PyObjectPtr origFn;
+    /** @brief 已知标准 is_affordance_available 底层函数（可为 nullptr）。 */
+    PyObjectPtr expectedAvailFn;
 };
 
 /** @brief FastSuperAffDescr 执行体：(cls, inst, context=None)。 */
@@ -1197,23 +1371,29 @@ struct FastSuperAffDescrObject
     if (rawSaRef.Get()->obType != &PyTuple_Type)
         return forwardOrig();
 
-    auto* filteredBorrowed { GetOrBuildFilteredStaticSa(rawSaRef.Get()) };
-    if (filteredBorrowed == nullptr)
+    auto hasCustomAvail { false };
+    auto filteredRef { GetOrBuildFilteredStaticSa(rawSaRef.Get(), descr->expectedAvailFn, hasCustomAvail) };
+    if (!filteredRef)
+    {
+        if (hasCustomAvail)
+            return forwardOrig();
         return nullptr;
+    }
 
     auto* rawIter { PyType_GenericAlloc(&FastSuperAffIterType, 0) };
     if (rawIter == nullptr)
         return nullptr;
     auto* itObj { reinterpret_cast<RawPtr<FastSuperAffIterObject>>(rawIter) };
-    itObj->staticTuple = filteredBorrowed;
-    PyIncRef(filteredBorrowed);
+    itObj->staticTuple = filteredRef.Release();
     itObj->inst = instReal;
     PyIncRef(instReal);
     itObj->context = (ctxObj != PyNone()) ? ctxObj : nullptr;
     PyIncRef(itObj->context);
     itObj->subIter = nullptr;
+    itObj->expectedAvailFn = descr->expectedAvailFn;
+    PyIncRef(itObj->expectedAvailFn);
     itObj->staticIdx = 0;
-    itObj->staticLen = PyTuple_Size(filteredBorrowed);
+    itObj->staticLen = PyTuple_Size(itObj->staticTuple);
     itObj->stage = 0;
     return rawIter;
 }
@@ -1222,7 +1402,8 @@ struct FastSuperAffDescrObject
 auto FastSuperAffDescrDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastSuperAffDescrObject>>(selfObj) };
-    PyDecRef(self->origFn);
+    PyClear(self->origFn);
+    PyClear(self->expectedAvailFn);
     PyObject_Free(selfObj);
 }
 
@@ -1279,6 +1460,9 @@ struct FastPairMemoObject
     PySsize maxSize;
 };
 
+/** @brief 跟踪所有存活 FastPairMemo 实例，便于切图或关闭热路径时统一释放缓存引用。 */
+inline std::vector<RawPtr<FastPairMemoObject>> activePairMemos {};
+
 /** @brief FastPairMemo 执行体。 */
 [[nodiscard]] auto ExecPairMemo(
     PyObjectPtr descrObj,
@@ -1307,19 +1491,36 @@ struct FastPairMemoObject
     }
 
     auto* other { PyTuple_GetItem(args, 0) };
-    auto keyRef { PyRef::Adopt(PyTuple_New(2)) };
+    // 键包含双方精确类型 (type(self), self, type(other), other)，彻底避免跨类型值相等（如 1 == True 或子类）串味
+    auto keyRef { PyRef::Adopt(PyTuple_New(4)) };
     if (!keyRef)
         return nullptr;
+    auto* selfTypeObj { reinterpret_cast<PyObjectPtr>(selfObj->obType) };
+    auto* otherTypeObj { reinterpret_cast<PyObjectPtr>(other->obType) };
+    PyIncRef(selfTypeObj);
     PyIncRef(selfObj);
+    PyIncRef(otherTypeObj);
     PyIncRef(other);
-    PyTuple_SetItem(keyRef.Get(), 0, selfObj);
-    PyTuple_SetItem(keyRef.Get(), 1, other);
+    PyTuple_SetItem(keyRef.Get(), 0, selfTypeObj);
+    PyTuple_SetItem(keyRef.Get(), 1, selfObj);
+    PyTuple_SetItem(keyRef.Get(), 2, otherTypeObj);
+    PyTuple_SetItem(keyRef.Get(), 3, other);
 
-    auto* hit { PyDict_GetItem(descr->cacheDict, keyRef.Get()) };
+    auto* hit { PyDict_GetItemWithError(descr->cacheDict, keyRef.Get()) };
     if (hit != nullptr)
     {
         PyIncRef(hit);
         return hit;
+    }
+    if (PyErr_Occurred() != nullptr)
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+        {
+            // 不可哈希参数：清错直算，绝不清空既有缓存
+            PyErr_Clear();
+            return PyObject_CallFunctionObjArgs(descr->origFn, selfObj, other, nullptr);
+        }
+        return nullptr;
     }
 
     auto resRef { PyRef::Adopt(PyObject_CallFunctionObjArgs(descr->origFn, selfObj, other, nullptr)) };
@@ -1330,7 +1531,12 @@ struct FastPairMemoObject
         PyDict_Clear(descr->cacheDict);
 
     if (PyDict_SetItem(descr->cacheDict, keyRef.Get(), resRef.Get()) != 0)
-        PyErr_Clear();  // 遇不可哈希入参静默忽略缓存写入
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+            PyErr_Clear();
+        else
+            return nullptr;
+    }
 
     return resRef.Release();
 }
@@ -1339,8 +1545,9 @@ struct FastPairMemoObject
 auto FastPairMemoDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastPairMemoObject>>(selfObj) };
-    PyDecRef(self->origFn);
-    PyDecRef(self->cacheDict);
+    std::erase(activePairMemos, self);
+    PyClear(self->origFn);
+    PyClear(self->cacheDict);
     PyObject_Free(selfObj);
 }
 
@@ -1420,7 +1627,8 @@ inline PyTypeObject FastPairMemoType {
     PyObjectPtr sourceAutonomy,
     PyObjectPtr origPotFn,
     PyObjectPtr origGenAopFn,
-    PyObjectPtr fastBaseRef
+    PyObjectPtr fastBaseRef,
+    PyObjectPtr origAopInit = nullptr
 ) noexcept -> PyObjectPtr
 {
     auto* raw { PyType_GenericAlloc(&FastPotentialInterType, 0) };
@@ -1437,11 +1645,16 @@ inline PyTypeObject FastPairMemoType {
     PyIncRef(self->origGenAopFn);
     self->fastBaseRef = (fastBaseRef != nullptr && fastBaseRef != PyNone()) ? fastBaseRef : nullptr;
     PyIncRef(self->fastBaseRef);
+    self->origAopInit = (origAopInit != nullptr && origAopInit != PyNone()) ? origAopInit : nullptr;
+    PyIncRef(self->origAopInit);
     return raw;
 }
 
 /** @brief 构造 FastSuperAffordances 描述符。 */
-[[nodiscard]] inline auto CreateFastSuperAffordances(PyObjectPtr origFn) noexcept -> PyObjectPtr
+[[nodiscard]] inline auto CreateFastSuperAffordances(
+    PyObjectPtr origFn,
+    PyObjectPtr expectedAvailFn = nullptr
+) noexcept -> PyObjectPtr
 {
     auto* raw { PyType_GenericAlloc(&FastSuperAffDescrType, 0) };
     if (raw == nullptr)
@@ -1449,6 +1662,8 @@ inline PyTypeObject FastPairMemoType {
     auto* self { reinterpret_cast<RawPtr<FastSuperAffDescrObject>>(raw) };
     self->origFn = origFn;
     PyIncRef(origFn);
+    self->expectedAvailFn = (expectedAvailFn != nullptr && expectedAvailFn != PyNone()) ? expectedAvailFn : nullptr;
+    PyIncRef(self->expectedAvailFn);
     return raw;
 }
 
@@ -1468,15 +1683,27 @@ inline PyTypeObject FastPairMemoType {
         return nullptr;
     }
     self->maxSize = maxSize > 64 ? maxSize : 8192;
+    try
+    {
+        activePairMemos.push_back(self);
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
     return raw;
 }
 
 /**
- * @brief 清空 4.0 FastAopPipeline 全部模块级静态缓存（切图或关闭热路径时释放强引用）。
+ * @brief 清空 4.0 FastAopPipeline 全部模块级静态缓存与存活 PairMemo 字典（切图或关闭热路径时释放强引用）。
  */
 inline auto ClearAopPipelineCaches() noexcept -> void
 {
     stockGenAopCache.clear();
     ClearStaticSaCache();
+    for (auto* memo : activePairMemos)
+    {
+        if (memo != nullptr && memo->cacheDict != nullptr)
+            PyDict_Clear(memo->cacheDict);
+    }
 }
 }

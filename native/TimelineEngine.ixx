@@ -9,7 +9,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <string>
+#include <span>
 #include <string_view>
 
 export module BBXY.SimTurbo.TimelineEngine;
@@ -94,12 +94,18 @@ public:
     }
 
     /**
-     * @brief 通知玩家下达了主动指令，开启 VIP 响应爆发窗。
+     * @brief 通知玩家下达了主动指令，开启 VIP 响应爆发窗（若当前处于暂停状态则延迟至恢复播放首帧生效）。
      * @param durationMs 爆发窗持续时长（毫秒，默认 1500ms，上限 4000ms）。
      */
     auto NotifyPlayerBurst(double durationMs = 1500.0) noexcept -> void
     {
         const auto clamped { std::clamp(durationMs, 200.0, 4000.0) };
+        if (isPaused_)
+        {
+            if (clamped > pendingBurstMs_)
+                pendingBurstMs_ = clamped;
+            return;
+        }
         const auto nowMs { MonotonicClock::NowMs() };
         const auto targetUntil { nowMs + clamped };
         if (targetUntil > burstUntilMs_)
@@ -118,12 +124,24 @@ public:
         const auto safeBase { (std::isfinite(baseMs) && baseMs > 4.0) ? baseMs : 33.0 };
         if (clockSpeed <= 0)
         {
+            isPaused_ = true;
             const auto pausedBudget { std::clamp(safeBase, 16.0, 33.0) };
             stats_.lastBudgetMs = pausedBudget;
             return pausedBudget;
         }
 
         const auto nowMs { MonotonicClock::NowMs() };
+        if (isPaused_)
+        {
+            isPaused_ = false;
+            if (pendingBurstMs_ > 0.0)
+            {
+                const auto targetUntil { nowMs + pendingBurstMs_ };
+                if (targetUntil > burstUntilMs_)
+                    burstUntilMs_ = targetUntil;
+                pendingBurstMs_ = 0.0;
+            }
+        }
         const auto inPlayerBurst { nowMs < burstUntilMs_ };
 
         // 按倍速选定稳态 [minMs, nominalMs, maxMs] 区间
@@ -163,9 +181,9 @@ public:
         }
         else if (stats_.unfinishedStreak >= 6 && (stats_.unfinishedStreak % 6) == 0)
         {
-            // 防饿死周期脉冲：每连续 6 帧未能排空时间轴，释放 1 次可控排空脉冲防止小人无限愣神
+            // 防饿死周期脉冲：始终高于当前倍速稳态上限 maxMs（+6ms，封顶 60ms），防止高倍速下反被压低
             ++stats_.antiStarvePulses;
-            budget = (clockSpeed >= 3) ? 44.0 : 32.0;
+            budget = std::min(maxMs + 6.0, 60.0);
         }
         else
         {
@@ -190,9 +208,17 @@ public:
      * @brief 反馈本帧 sim_timeline.simulate 的真实硬件执行耗时与完成状态。
      * @param elapsedMs 本次 simulate 实际墙钟耗时（毫秒）。
      * @param finished simulate 是否返回 True（所有到期事件已排空）。
+     * @param clockSpeed 当前倍速（<= 0 表示暂停，暂停帧不洗零 EWMA 也不重置活跃连击）。
      */
-    auto RecordTickResult(double elapsedMs, bool finished) noexcept -> void
+    auto RecordTickResult(double elapsedMs, bool finished, int clockSpeed = 1) noexcept -> void
     {
+        if (clockSpeed <= 0)
+        {
+            isPaused_ = true;
+            return;
+        }
+        isPaused_ = false;
+
         const auto safeMs { (std::isfinite(elapsedMs) && elapsedMs >= 0.0) ? std::min(elapsedMs, 5000.0) : 0.0 };
         ++stats_.totalTicks;
         stats_.lastTickMs = safeMs;
@@ -226,11 +252,15 @@ public:
     {
         stats_ = PacingStats {};
         burstUntilMs_ = 0.0;
+        pendingBurstMs_ = 0.0;
+        isPaused_ = false;
     }
 
 private:
     PacingStats stats_ {};
     double burstUntilMs_ {};
+    double pendingBurstMs_ {};
+    bool isPaused_ {};
 };
 
 /**
@@ -244,18 +274,40 @@ enum class WatchdogVerdict : int
 };
 
 /**
- * @brief 单条熔断肇事元素诊断记录（供 simturbo.diag 溯源坏 Mod）。
+ * @brief 将 UTF-8 字符串按多字节字符边界安全截断拷贝到定长缓冲（绝不切碎中文/日文等多字节码点）。
+ * @param src 源 UTF-8 视图。
+ * @param dst 目标以 '\0' 结尾的字符缓冲。
+ */
+inline auto CopyUtf8Safe(std::string_view src, std::span<char> dst) noexcept -> void
+{
+    if (dst.empty())
+        return;
+    const auto maxBytes { dst.size() - 1 };
+    auto len { std::min(src.size(), maxBytes) };
+    if (len < src.size())
+    {
+        // 若截断边界落在 UTF-8 续字节 (10xxxxxx) 上，向前回退至当前字符首字节之前
+        while (len > 0 && (static_cast<unsigned char>(src[len]) & 0xC0U) == 0x80U)
+            --len;
+    }
+    for (std::size_t i {}; i < len; ++i)
+        dst[i] = src[i];
+    dst[len] = '\0';
+}
+
+/**
+ * @brief 单条熔断肇事元素诊断记录（定长零堆分配，UTF-8 安全，供 simturbo.diag 溯源坏 Mod）。
  */
 struct CulpritRecord
 {
     /** @brief 触发原因（1=LIVELOCK，2=STALL_MS）。 */
     int reasonCode {};
-    /** @brief 肇事元素类名。 */
-    std::string elemType {};
-    /** @brief 肇事元素所属模块名。 */
-    std::string modName {};
-    /** @brief 附加描述（如交互/生成器名）。 */
-    std::string detail {};
+    /** @brief 肇事元素类名（UTF-8 定长缓冲）。 */
+    std::array<char, 129> elemType {};
+    /** @brief 肇事元素所属模块名（UTF-8 定长缓冲）。 */
+    std::array<char, 161> modName {};
+    /** @brief 附加描述（UTF-8 定长缓冲，如交互/生成器名）。 */
+    std::array<char, 201> detail {};
     /** @brief 连续零推进帧数。 */
     std::uint32_t stuckTicks {};
     /** @brief 累计阻塞墙钟毫秒数。 */
@@ -328,7 +380,8 @@ public:
             return WatchdogVerdict::Ok;
         }
 
-        const auto safeMs { (std::isfinite(tickElapsedMs) && tickElapsedMs >= 0.0) ? tickElapsedMs : 0.0 };
+        // 单帧最高按 1000ms 计入累计卡顿耗时，杜绝 Alt-Tab/系统挂起单次尖刺直接跨过 2500ms 阈值误杀正常协程
+        const auto safeMs { (std::isfinite(tickElapsedMs) && tickElapsedMs >= 0.0) ? std::min(tickElapsedMs, 1000.0) : 0.0 };
         if (slot.lastHandleId == headHandleId && slot.lastSimNowTicks == simNowTicks)
         {
             ++slot.stuckTicks;
@@ -379,13 +432,13 @@ public:
         std::string_view detail,
         std::uint32_t stuckTicks,
         double stuckMs
-    ) -> void
+    ) noexcept -> void
     {
         auto& rec { ring_[ringHead_] };
         rec.reasonCode = reasonCode;
-        rec.elemType.assign(elemType.substr(0, 128));
-        rec.modName.assign(modName.substr(0, 160));
-        rec.detail.assign(detail.substr(0, 200));
+        CopyUtf8Safe(elemType, rec.elemType);
+        CopyUtf8Safe(modName, rec.modName);
+        CopyUtf8Safe(detail, rec.detail);
         rec.stuckTicks = stuckTicks;
         rec.stuckMs = stuckMs;
         rec.timestampMs = MonotonicClock::NowMs();
@@ -421,9 +474,9 @@ public:
                 PyRef::Adopt(Py_BuildValue(
                     "(ssssKdd)",
                     reasonStr,
-                    r.elemType.c_str(),
-                    r.modName.c_str(),
-                    r.detail.c_str(),
+                    r.elemType.data(),
+                    r.modName.data(),
+                    r.detail.data(),
                     static_cast<unsigned long long>(r.stuckTicks),
                     r.stuckMs,
                     ageSec

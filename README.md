@@ -23,8 +23,8 @@
 Unlike traditional script mods that only adjust scheduling slices or forcibly discard delayed timeline elements, SimTurbo targets the root computational cost directly: reducing algorithmic complexity on dense lots, eliminating millions of Python interpreter frames and temporary allocations per minute, and introducing a hardware-clock closed-loop pacing controller alongside a deterministic livelock watchdog with culprit attribution.
 
 - **Zero binary modification**: Never patches `Game/Bin` executables or DLLs.
-- **Reproducible cloud builds & attestation**: Release binaries are compiled directly on GitHub Actions (`windows-latest`, MSVC `/W4 /WX`) and cryptographically signed with [GitHub Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) (`gh attestation verify SimTurbo_v1.0.0.zip --repo SupersetFish/SimTurbo`).
-- **Semantics-preserving**: Verified against 75 EA `v1.130` bytecode contracts and 18 equivalence/refcount-leak test suites; no gameplay systems are stripped or simplified.
+- **Reproducible cloud builds & attestation**: Release binaries are statically linked against the MSVC runtime (`/MT`, zero extra `MSVCP140.dll` redistributable required), compiled directly on GitHub Actions (`windows-latest`, MSVC `/W4 /WX`), and cryptographically signed with [GitHub Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) (`gh attestation verify SimTurbo_v1.0.1.zip --repo SupersetFish/SimTurbo`).
+- **Semantics-preserving**: Verified against 75 EA `v1.130` bytecode contracts and 19 equivalence/regression/refcount-leak test suites; no gameplay systems are stripped or simplified.
 - **Language-agnostic**: Operates purely on internal engine symbols (zero STBL overrides), compatible with all 18 official *The Sims 4* language editions. In-game console feedback automatically localizes for `en`, `zh-CN`, `zh-TW`, `ja`, and `ko`.
 - **Reversible at runtime**: Toggle cleanly between native acceleration and stock EA implementations live via `simturbo.l1 off` / `simturbo.l1 on`.
 
@@ -89,7 +89,7 @@ SimTurbo addresses these bottlenecks across three coordinated engineering layers
 ```mermaid
 flowchart TB
     Game["The Sims 4 (CPython 3.7.0 x64 Simulation Loop)"] --> Bridge["simturbo_l1 Bridge & Fault Isolation"]
-    Bridge --> Native["simturbo_native_x64.pyd (10 C++23 Modules / AVX2 / 45 Exports)"]
+    Bridge --> Native["simturbo_native_x64.pyd (10 C++23 Modules / AVX2 / 48 Exports)"]
     Bridge --> Coexist["Soft Coexistence Detector (SFU v3 / Unclogger)"]
 
     subgraph NativeCore["C++23 + AVX2 Native Runtime"]
@@ -142,11 +142,11 @@ flowchart TB
 | **Copperdale Highschool (3,642 objects, 54 min)** | Empty reservation fast paths / pruned objects | `0` / `0` | **`5,636,654`** / **`177,971`** | **Zero handler allocations** |
 | **Residential lot (26 min, 20,775 active frames)** | Mean `Zone.update` (overall / 1x speed) | — | **`6.11 ms` / `2.98 ms`** (`P50 < 2 ms`) | **Only 3.1% frames `>= 33 ms`** |
 
-### B. Reproducible CPython 3.7.0 Micro-Benchmarks (`v1.0.0`)
+### B. Reproducible CPython 3.7.0 Micro-Benchmarks (`v1.0.1`)
 
 Executed directly on the game's embedded CPython 3.7.0 interpreter via `tests/test_simturbo_all.py`:
 
-| Benchmark | Workload (Bit-Exact Parity Verified) | Baseline | SimTurbo `v1.0.0` | Speedup |
+| Benchmark | Workload (Bit-Exact Parity Verified) | Baseline | SimTurbo `v1.0.1` | Speedup |
 | :--- | :--- | ---: | ---: | :---: |
 | **Bench A** | `configparser.read` repeated reads (×1,500) | `669.8 ms` | **`7.7 ms`** | **87.2×** |
 | **Bench B** | `@cached_test` descriptor dispatch (×60k) | `31.7 ms` | **`15.0 ms`** | **2.11×** |
@@ -168,18 +168,18 @@ Executed directly on the game's embedded CPython 3.7.0 interpreter via `tests/te
 | **Bench R** | `ScriptObject.super_affordances` (20 affordances × 60k) | `127.8 ms` | **`21.8 ms`** | **5.88×** |
 | **Bench S** | `PostureManifestEntry.intersect` memoized (×150k) | `88.1 ms` | **`16.9 ms`** | **5.21×** |
 
-> All 45 native exports pass 5,000–10,000-iteration CPython reference-count neutrality tests (`sys.getrefcount` delta = 0). Micro-benchmark speedups measure isolated subsystem throughput; whole-frame gains depend on lot density, active mod count, and CPU single-core performance.
+> All 48 native exports pass 5,000–10,000-iteration CPython reference-count neutrality tests (`sys.getrefcount` delta = 0). Micro-benchmark speedups measure isolated subsystem throughput; whole-frame gains depend on lot density, active mod count, and CPU single-core performance.
 
 ---
 
 ## Installation
 
 ### Requirements
-- Windows 10 / 11 (64-bit) with an AVX2-capable CPU (Intel Haswell 2013+ / AMD Excavator or Ryzen+)
+- Windows 10 / 11 (64-bit); statically linked (`/MT`) with zero external VC++ Redistributable dependency. AVX2-capable CPU (Intel Haswell 2013+ / AMD Ryzen+) is recommended for the native engine (older non-AVX2 CPUs are safely detected via runtime CPUID and gracefully fall back to the pure-Python L1.5 engine)
 - *The Sims 4* (all 18 official game languages supported)
 
 ### Steps
-1. Download `SimTurbo_v1.0.0.zip` from the [Latest Release](https://github.com/SupersetFish/SimTurbo/releases/latest).
+1. Download `SimTurbo_v1.0.1.zip` from the [Latest Release](https://github.com/SupersetFish/SimTurbo/releases/latest).
 2. Extract into `Documents\Electronic Arts\The Sims 4\Mods\` so that `.ts4script` and `.pyd` reside at most **one subfolder deep**:
    ```text
    Documents\Electronic Arts\The Sims 4\Mods\
@@ -208,7 +208,7 @@ Executed directly on the game's embedded CPython 3.7.0 interpreter via `tests/te
 
 ## Compatibility & Coexistence
 
-SimTurbo `v1.0.0` is self-contained and designed to run standalone. If other simulation-scheduling mods are present, bidirectional soft detection automatically yields overlapping hooks regardless of load order:
+SimTurbo `v1.0.1` is self-contained and designed to run standalone. If other simulation-scheduling mods are present, bidirectional soft detection automatically yields overlapping hooks regardless of load order:
 
 | Configuration | SimTurbo Behavior | `simturbo.status` Indicator |
 | :--- | :--- | :--- |

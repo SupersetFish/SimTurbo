@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-SimTurbo v1.0.0 (C++23 Native) 通用模拟加速引擎入口
+SimTurbo v1.0.1 (C++23 Native) 通用模拟加速引擎入口
 """
 import sims4.log
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 logger = sims4.log.Logger("SimTurbo", default_owner="SimTurbo")
 

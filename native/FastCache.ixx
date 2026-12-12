@@ -2,6 +2,9 @@ module;
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
+#include <utility>
 
 export module BBXY.SimTurbo.FastCache;
 
@@ -48,7 +51,8 @@ struct CacheInternedKeys
         keys.allCachedFunctions = PyUnicode_InternFromString("all_cached_functions");
         keys.add = PyUnicode_InternFromString("add");
         keys.emptyTuple = PyTuple_New(0);
-        keys.kwMarker = PyUnicode_InternFromString("__st_kw__");
+        // 分配独立唯一的 object() 实例作关键字哨兵，确保任何用户字符串都绝不可能与之碰撞
+        keys.kwMarker = PyType_GenericAlloc(&PyBaseObject_Type, 0);
     }
     return keys;
 }
@@ -97,10 +101,11 @@ struct FastCachedObject
 };
 
 /**
- * @brief 从 kwargs 字典零分配构造紧凑扁平键元组：(prefixObj, k0, v0, k1, v1, ...)。
+ * @brief 从 kwargs 字典构造无碰撞且与关键字顺序无关的规范扁平键元组：
+ *        (prefixObj, kwMarker, k0, v0, k1, v1, ...)。
  * @param prefixObj 主键对象（如 test 实例或 args 元组）。
  * @param kwargs 可选关键字参数字典（可为空）。
- * @returns 拥有引用的新键对象；若无 kwargs 则直接返回 prefixObj 的新增引用。
+ * @returns 拥有引用的新键对象；若无 kwargs 则直接返回 prefixObj 的新增引用；失败返回空 PyRef 并已设异常。
  */
 [[nodiscard]] inline auto BuildFlatKey(PyObjectPtr prefixObj, PyObjectPtr kwargs) noexcept -> PyRef
 {
@@ -108,24 +113,86 @@ struct FastCachedObject
     if (kwLen <= 0)
         return PyRef::Borrow(prefixObj);
 
-    // 扁平化布局省去 frozenset 与 kwargs.items() 视图对象分配
-    auto keyTuple { PyRef::Adopt(PyTuple_New(1 + kwLen * 2)) };
+    const auto& keys { GetInternedKeys() };
+    if (keys.kwMarker == nullptr)
+    {
+        static_cast<void>(PyErr_NoMemory());
+        return {};
+    }
+
+    auto keyTuple { PyRef::Adopt(PyTuple_New(2 + kwLen * 2)) };
     if (!keyTuple)
         return {};
 
     PyIncRef(prefixObj);
     PyTuple_SetItem(keyTuple.Get(), 0, prefixObj);
+    PyIncRef(keys.kwMarker);
+    PyTuple_SetItem(keyTuple.Get(), 1, keys.kwMarker);
+
+    if (kwLen == 1)
+    {
+        PySsize pos {};
+        PyObjectPtr k {};
+        PyObjectPtr v {};
+        if (PyDict_Next(kwargs, &pos, &k, &v) != 0)
+        {
+            PyIncRef(k);
+            PyTuple_SetItem(keyTuple.Get(), 2, k);
+            PyIncRef(v);
+            PyTuple_SetItem(keyTuple.Get(), 3, v);
+        }
+        return keyTuple;
+    }
+
+    using KvPair = std::pair<PyObjectPtr, PyObjectPtr>;
+    constexpr PySsize stackCap { 16 };
+    KvPair stackPairs[stackCap] {};
+    std::unique_ptr<KvPair[]> heapPairs {};
+    RawPtr<KvPair> pairs { stackPairs };
+
+    if (kwLen > stackCap)
+    {
+        heapPairs.reset(new (std::nothrow) KvPair[static_cast<std::size_t>(kwLen)] {});
+        if (!heapPairs)
+        {
+            static_cast<void>(PyErr_NoMemory());
+            return {};
+        }
+        pairs = heapPairs.get();
+    }
 
     PySsize pos {};
-    PySsize slot { 1 };
+    PySsize count {};
     PyObjectPtr k {};
     PyObjectPtr v {};
-    while (PyDict_Next(kwargs, &pos, &k, &v) != 0)
+    while (PyDict_Next(kwargs, &pos, &k, &v) != 0 && count < kwLen)
+        pairs[count++] = { k, v };
+
+    // 按关键字键名进行稳定插入排序，彻底消除 kwargs 传入顺序导致的重复缓存与未命中
+    for (PySsize i { 1 }; i < count; ++i)
     {
-        PyIncRef(k);
-        PyTuple_SetItem(keyTuple.Get(), slot++, k);
-        PyIncRef(v);
-        PyTuple_SetItem(keyTuple.Get(), slot++, v);
+        const auto cur { pairs[i] };
+        PySsize j { i - 1 };
+        while (j >= 0)
+        {
+            const auto lt { PyObject_RichCompareBool(cur.first, pairs[j].first, pyLt) };
+            if (lt < 0)
+                return {};
+            if (lt == 0)
+                break;
+            pairs[j + 1] = pairs[j];
+            --j;
+        }
+        pairs[j + 1] = cur;
+    }
+
+    PySsize slot { 2 };
+    for (PySsize i {}; i < count; ++i)
+    {
+        PyIncRef(pairs[i].first);
+        PyTuple_SetItem(keyTuple.Get(), slot++, pairs[i].first);
+        PyIncRef(pairs[i].second);
+        PyTuple_SetItem(keyTuple.Get(), slot++, pairs[i].second);
     }
     return keyTuple;
 }
@@ -134,12 +201,14 @@ struct FastCachedObject
  * @brief 从 caches 模块字典快速读取布尔开关值。
  * @param dict caches.__dict__ 指针。
  * @param key 驻留键对象。
- * @returns 标志为真返回 true。
+ * @returns 1=真，0=假或不存在，-1=读取出错且已设异常。
  */
-[[nodiscard]] inline auto ReadBoolFlag(PyObjectPtr dict, PyObjectPtr key) noexcept -> bool
+[[nodiscard]] inline auto ReadBoolFlag(PyObjectPtr dict, PyObjectPtr key) noexcept -> int
 {
-    auto* val { PyDict_GetItem(dict, key) };
-    return (val != nullptr) && (PyObject_IsTrue(val) == 1);
+    auto* val { PyDict_GetItemWithError(dict, key) };
+    if (val == nullptr)
+        return PyErr_Occurred() != nullptr ? -1 : 0;
+    return PyObject_IsTrue(val);
 }
 
 /**
@@ -150,9 +219,16 @@ struct FastCachedObject
  */
 [[nodiscard]] inline auto ReadGlobalVersion(PyObjectPtr dict, PyObjectPtr key) noexcept -> long long
 {
-    auto* val { PyDict_GetItem(dict, key) };
+    auto* val { PyDict_GetItemWithError(dict, key) };
     if (val == nullptr)
+    {
+        if (PyErr_Occurred() != nullptr)
+        {
+            PyErr_Clear();
+            return -1;
+        }
         return 0;
+    }
     const auto ver { PyLong_AsLongLong(val) };
     if (ver == -1 && PyErr_Occurred() != nullptr)
     {
@@ -198,9 +274,9 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
     auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
     if (self->weakrefList != nullptr)
         PyObject_ClearWeakRefs(rawSelf);
-    PyDecRef(self->origFn);
-    PyDecRef(self->cachesDict);
-    PyDecRef(self->cacheDict);
+    PyClear(self->origFn);
+    PyClear(self->cachesDict);
+    PyClear(self->cacheDict);
     PyObject_Free(rawSelf);
 }
 
@@ -221,7 +297,10 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
     auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
     auto& keys { GetInternedKeys() };
 
-    if (ReadBoolFlag(self->cachesDict, keys.skipCache))
+    const auto skipFlag { ReadBoolFlag(self->cachesDict, keys.skipCache) };
+    if (skipFlag < 0)
+        return nullptr;
+    if (skipFlag != 0)
         return PyObject_Call(self->origFn, args, kwargs);
 
     if (PyTuple_Size(args) < 1)
@@ -229,9 +308,19 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
 
     auto* testObj { PyTuple_GetItem(args, 0) };
     const auto gv { ReadGlobalVersion(self->cachesDict, keys.globalCacheVersion) };
-    const auto skipOnce { ReadBoolFlag(self->cachesDict, keys.skipCacheOnce) };
+    const auto skipOnceFlag { ReadBoolFlag(self->cachesDict, keys.skipCacheOnce) };
+    if (skipOnceFlag < 0)
+        return nullptr;
 
-    if (gv != self->cacheVersion || skipOnce)
+    if (skipOnceFlag != 0)
+    {
+        // 严格对齐 EA caches.py：skip_cache_once 无条件清缓存并重置标志，不调用 qualifies_for_cache_clear()
+        if (PyDict_SetItem(self->cachesDict, keys.skipCacheOnce, PyFalse()) != 0)
+            return nullptr;
+        PyDict_Clear(self->cacheDict);
+        self->cacheVersion = gv;
+    }
+    else if (gv != self->cacheVersion)
     {
         // 严格遵守 EA qualifies_for_cache_clear() 契约
         auto qualMethod { PyRef::Adopt(PyObject_GetAttr(testObj, keys.qualifiesForClear)) };
@@ -241,18 +330,21 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
             auto qualRes { PyRef::Adopt(PyObject_Call(qualMethod.Get(), keys.emptyTuple, nullptr)) };
             if (!qualRes)
                 return nullptr;
-            shouldClear = (PyObject_IsTrue(qualRes.Get()) == 1);
+            const auto qt { PyObject_IsTrue(qualRes.Get()) };
+            if (qt < 0)
+                return nullptr;
+            shouldClear = (qt != 0);
         }
         else
         {
+            if (PyErr_ExceptionMatches(PyExc_AttributeError) == 0)
+                return nullptr;
             PyErr_Clear();
             shouldClear = true;
         }
 
         if (shouldClear)
         {
-            if (skipOnce)
-                PyDict_SetItem(self->cachesDict, keys.skipCacheOnce, PyFalse());
             PyDict_Clear(self->cacheDict);
             self->cacheVersion = gv;
         }
@@ -262,8 +354,8 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
     if (!keyRef)
         return nullptr;
 
-    // PyDict_GetItem 永不抛 KeyError 异常；若遇不可哈希键则清除错误后直接执行原函数
-    auto* hit { PyDict_GetItem(self->cacheDict, keyRef.Get()) };
+    // PyDict_GetItemWithError 区分“未命中”与“哈希/比较异常”：仅 TypeError 不可哈希跳过缓存，其余异常如实传播
+    auto* hit { PyDict_GetItemWithError(self->cacheDict, keyRef.Get()) };
     if (hit != nullptr)
     {
         PyIncRef(hit);
@@ -284,7 +376,12 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
         return nullptr;
 
     if (PyDict_SetItem(self->cacheDict, keyRef.Get(), computed.Get()) != 0)
-        PyErr_Clear();
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+            PyErr_Clear();
+        else
+            return nullptr;
+    }
 
     return computed.Release();
 }
@@ -308,7 +405,10 @@ inline auto FastCachedTestDealloc(PyObjectPtr rawSelf) noexcept -> void
 [[nodiscard]] inline auto FastCachedTestSetVersion(PyObjectPtr rawSelf, PyObjectPtr val, RawPtr<void>) noexcept -> int
 {
     if (val == nullptr)
+    {
+        PyErr_SetString(PyExc_AttributeError, "can't delete attribute 'cache_version'");
         return -1;
+    }
     auto* self { reinterpret_cast<RawPtr<FastCachedTestObject>>(rawSelf) };
     const auto v { PyLong_AsLongLong(val) };
     if (v == -1 && PyErr_Occurred() != nullptr)
@@ -368,10 +468,10 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
     auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
     if (self->weakrefList != nullptr)
         PyObject_ClearWeakRefs(rawSelf);
-    PyDecRef(self->origFn);
-    PyDecRef(self->cachesDict);
-    PyDecRef(self->cacheDict);
-    PyDecRef(self->keyFn);
+    PyClear(self->origFn);
+    PyClear(self->cachesDict);
+    PyClear(self->cacheDict);
+    PyClear(self->keyFn);
     PyObject_Free(rawSelf);
 }
 
@@ -381,7 +481,10 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
     auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
     auto& keys { GetInternedKeys() };
 
-    if (ReadBoolFlag(self->cachesDict, keys.skipCache))
+    const auto skipFlag { ReadBoolFlag(self->cachesDict, keys.skipCache) };
+    if (skipFlag < 0)
+        return nullptr;
+    if (skipFlag != 0)
         return PyObject_Call(self->origFn, args, kwargs);
 
     const auto gv { ReadGlobalVersion(self->cachesDict, keys.globalCacheVersion) };
@@ -399,7 +502,7 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
     if (!keyRef)
         return nullptr;
 
-    auto* hit { PyDict_GetItem(self->cacheDict, keyRef.Get()) };
+    auto* hit { PyDict_GetItemWithError(self->cacheDict, keyRef.Get()) };
     if (hit != nullptr)
     {
         PyIncRef(hit);
@@ -419,21 +522,30 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
     if (!computed)
         return nullptr;
 
-    // 遵守 maxsize 容量上限：Python 3.7 dict 严格保序，满容时淘汰最早插入项
-    if (self->maxSize > 0 && PyDict_Size(self->cacheDict) >= self->maxSize)
+    // 先写入缓存，确认成功后再按 maxsize 淘汰最老项，避免写入失败时误驱逐有效缓存
+    if (PyDict_SetItem(self->cacheDict, keyRef.Get(), computed.Get()) != 0)
     {
-        PySsize pos {};
-        PyObjectPtr oldestKey {};
-        PyObjectPtr oldestVal {};
-        if (PyDict_Next(self->cacheDict, &pos, &oldestKey, &oldestVal) != 0)
+        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+            PyErr_Clear();
+        else
+            return nullptr;
+    }
+    else if (self->maxSize > 0)
+    {
+        while (PyDict_Size(self->cacheDict) > self->maxSize)
         {
+            PySsize pos {};
+            PyObjectPtr oldestKey {};
+            PyObjectPtr oldestVal {};
+            if (PyDict_Next(self->cacheDict, &pos, &oldestKey, &oldestVal) == 0)
+                break;
             if (PyDict_DelItem(self->cacheDict, oldestKey) != 0)
+            {
                 PyErr_Clear();
+                break;
+            }
         }
     }
-
-    if (PyDict_SetItem(self->cacheDict, keyRef.Get(), computed.Get()) != 0)
-        PyErr_Clear();
 
     return computed.Release();
 }
@@ -457,7 +569,10 @@ inline auto FastCachedDealloc(PyObjectPtr rawSelf) noexcept -> void
 [[nodiscard]] inline auto FastCachedSetVersion(PyObjectPtr rawSelf, PyObjectPtr val, RawPtr<void>) noexcept -> int
 {
     if (val == nullptr)
+    {
+        PyErr_SetString(PyExc_AttributeError, "can't delete attribute 'cache_version'");
         return -1;
+    }
     auto* self { reinterpret_cast<RawPtr<FastCachedObject>>(rawSelf) };
     const auto v { PyLong_AsLongLong(val) };
     if (v == -1 && PyErr_Occurred() != nullptr)
@@ -525,6 +640,8 @@ inline PyGetSetDef fastCachedGetSet[] {
     {
         PyErr_Clear();
         auto dictAttrName { PyRef::Adopt(PyUnicode_FromString("__dict__")) };
+        if (!dictAttrName)
+            return nullptr;
         cachesDictRef = PyRef::Adopt(PyObject_GetAttr(cachesMod, dictAttrName.Get()));
         if (!cachesDictRef)
             return nullptr;
@@ -570,6 +687,8 @@ inline PyGetSetDef fastCachedGetSet[] {
     {
         PyErr_Clear();
         auto dictAttrName { PyRef::Adopt(PyUnicode_FromString("__dict__")) };
+        if (!dictAttrName)
+            return nullptr;
         cachesDictRef = PyRef::Adopt(PyObject_GetAttr(cachesMod, dictAttrName.Get()));
         if (!cachesDictRef)
             return nullptr;

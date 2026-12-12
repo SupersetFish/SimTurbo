@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-SimTurbo v1.0.0 (C++23 Native) - 游戏内控制台热切换与诊断命令
+SimTurbo v1.0.1 (C++23 Native) - 游戏内控制台热切换与诊断命令
 用法（Ctrl+Shift+C）:
-  simturbo.status              查看总开关、v1.0.0 原生引擎状态、节拍器与死锁卫士遥测及统计
+  simturbo.status              查看总开关、v1.0.1 原生引擎状态、节拍器与死锁卫士遥测及统计
   simturbo.diag                查看确定性死锁卫士熔断记录（精准溯源卡死时间轴的坏 Mod / 元素）
   simturbo.l1 on               热开启全部原生加速（并自动切换 Profiler 阶段）
   simturbo.l1 off              热关闭并无损还原全部原版实现（切回 BASELINE 对比）
@@ -12,7 +12,7 @@ SimTurbo v1.0.0 (C++23 Native) - 游戏内控制台热切换与诊断命令
 """
 import sims4.commands
 
-from simturbo_l1 import autonomy_pruner, cache_accel, hotpath_accel, posture_accel, timeline_engine
+from simturbo_l1 import autonomy_pruner, cache_accel, hotpath_accel, ini_cache, posture_accel, timeline_engine
 from simturbo_l1.config import ALL_MODULE_NAMES, CONFIG
 from simturbo_l1.native_bridge import get_native_status
 
@@ -122,7 +122,7 @@ def cmd_simturbo_status(_connection=None):
     out = sims4.commands.CheatOutput(_connection)
     t_cnt, c_cnt, mode = cache_accel.get_patched_counts()
     coexist_pacing, coexist_wd = timeline_engine.get_coexist_status()
-    out("[SimTurbo v1.0.0] Master={} | Native={} | CacheAccel={} (Tests={} / Cached={}) | TopK={}/{} | NpcSlice={}ms".format(
+    out("[SimTurbo v1.0.1] Master={} | Native={} | CacheAccel={} (Tests={} / Cached={}) | TopK={}/{} | NpcSlice={}ms".format(
         "ON" if CONFIG.enabled else "OFF",
         get_native_status(),
         mode,
@@ -163,7 +163,7 @@ def cmd_simturbo_diag(_connection=None):
     out = sims4.commands.CheatOutput(_connection)
     _, coexist_wd = timeline_engine.get_coexist_status()
     wd_evals, wd_tot, wd_live, wd_stall, recent = timeline_engine.get_watchdog_diagnostics()
-    out("[SimTurbo v1.0.0 Watchdog Diag] State={} | Evals={} | Rescued={} (Livelock={}, StallMs={})".format(
+    out("[SimTurbo v1.0.1 Watchdog Diag] State={} | Evals={} | Rescued={} (Livelock={}, StallMs={})".format(
         "COEXIST({})".format(coexist_wd) if coexist_wd else ("ACTIVE" if CONFIG.is_active("timeline_guard") else "OFF"),
         wd_evals, wd_tot, wd_live, wd_stall,
     ))
@@ -202,6 +202,7 @@ def cmd_simturbo_l1(action="status", _connection=None):
         cache_accel.apply_state()
         autonomy_pruner.clear_spatial_registry()
         posture_accel.clear_posture_cache()
+        ini_cache.clear_ini_cache()
         timeline_engine.reset_state()
         switched = CONFIG.notify_profiler_phase("BASELINE")
         if act == "save_off":
@@ -224,6 +225,7 @@ def cmd_simturbo_mod(mod_name="", state="", _connection=None):
     if st in ("on", "1", "true"):
         setattr(CONFIG, name, True)
         CONFIG.tripped_modules.discard(name)
+        CONFIG.errors[name] = 0
     elif st in ("off", "0", "false"):
         setattr(CONFIG, name, False)
     else:
@@ -240,6 +242,10 @@ def cmd_simturbo_mod(mod_name="", state="", _connection=None):
         autonomy_pruner.clear_spatial_registry()
     if name == "posture_cache" and not CONFIG.posture_cache:
         posture_accel.clear_posture_cache()
+    if name == "ini_cache" and not CONFIG.ini_cache:
+        ini_cache.clear_ini_cache()
+    if name in ("pacing_controller", "timeline_guard") and not getattr(CONFIG, name):
+        timeline_engine.reset_state()
     out(_get_msg("mod_set").format(
         name, "ON" if getattr(CONFIG, name) else "OFF", "ON" if CONFIG.enabled else "OFF"
     ))

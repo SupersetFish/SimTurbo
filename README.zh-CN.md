@@ -23,8 +23,8 @@
 与仅调节时间片参数或基于超时强制清除元素的传统脚本修复不同，SimTurbo 直接针对模拟卡顿的计算根源进行底层治理：降低大型地段的算法复杂度、消除每分钟数百万次 Python 解释器栈帧与临时对象分配，并提供基于硬件单调时钟的闭环自适应节拍器与支持肇事模组溯源的确定性死锁卫士。
 
 - **零二进制修改**：不触碰 `Game/Bin` 下的任何官方可执行文件或动态库。
-- **云端公开构建与防篡改签名**：Release 二进制由 GitHub Actions 官方服务器直接从公开源码自动编译并通过 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) 密码学签名（可使用 `gh attestation verify SimTurbo_v1.0.0.zip --repo SupersetFish/SimTurbo` 验真）。
-- **严格语义等价**：通过 75 项 EA `v1.130` 真实字节码契约校验与 18 组功能/零引用泄漏测试，不删减任何游戏机制。
+- **云端公开构建与防篡改签名**：Release 二进制采用 `/MT` 静态链接运行库（零额外 `MSVCP140.dll` 依赖），由 GitHub Actions 官方服务器直接从公开源码自动编译并通过 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) 密码学签名（可使用 `gh attestation verify SimTurbo_v1.0.1.zip --repo SupersetFish/SimTurbo` 验真）。
+- **严格语义等价**：通过 75 项 EA `v1.130` 真实字节码契约校验与 19 组功能/审计回归/零引用泄漏测试，不删减任何游戏机制。
 - **全语言版本兼容**：完全工作于引擎内部符号层，不含任何 STBL 文本覆盖，原生兼容《模拟人生 4》全部 18 种官方语言版本；控制台反馈自动适配简体中文、繁體中文、English、日本語与한국어。
 - **运行时无损热切换**：随时可通过 `simturbo.l1 off` / `simturbo.l1 on` 在原生加速与 EA 原版实现间无损切换，便于同场景实测对比。
 
@@ -79,7 +79,7 @@
 SimTurbo 从三个工程层级协同解决上述瓶颈：
 
 1. **算法复杂度削减**：以常驻 SoA 空间注册表 + 同款家具 $O(N)$ `nth_element` Top-K 空间剪枝、AVX2 广播器批量空间剔除、姿势图 A* 可采纳欧氏+楼层惩罚下界、空预约 $O(1)$ 直通路径、选角过滤器廉价条件前置重排，以及基于 `(mtime, size)` 的透明 `configparser` 缓存，直接消除大量冗余计算。
-2. **CPython 3.7 原生 C++23 提权**：将 10 个 C++23 命名模块（`.ixx`）编译为单一 x64 扩展（`simturbo_native_x64.pyd`，含 45 项导出接口）。利用自定义 `PyTypeObject` 描述符（`tp_call` / `tp_descr_get` / `tp_iternext`）、对象池、256 槽 $O(1)$ 枚举直映表与释放 GIL 的 AVX2 数值核，显著削减解释器开销并确保引用计数零泄漏。
+2. **CPython 3.7 原生 C++23 提权**：将 10 个 C++23 命名模块（`.ixx`）编译为单一 x64 扩展（`simturbo_native_x64.pyd`，含 48 项导出接口）。利用自定义 `PyTypeObject` 描述符（`tp_call` / `tp_descr_get` / `tp_iternext`）、对象池、256 槽 $O(1)$ 枚举直映表与释放 GIL 的 AVX2 数值核，显著削减解释器开销并确保引用计数零泄漏。
 3. **闭环时间轴控制与确定性诊断**：内置基于 Windows `QueryPerformanceCounter` 的非对称 EWMA 自适应节拍器（含 1.5 s 玩家指令 VIP 爆发窗与防饿死周期脉冲），结合按 `(timeline_id, head_handle_id, sim_now_ticks)` 追踪零推进不变量的确定性死锁卫士，调用官方 `Timeline.hard_stop` 安全隔离死锁元素，并通过 `simturbo.diag` 报告肇事模组与协程名。
 
 ---
@@ -89,7 +89,7 @@ SimTurbo 从三个工程层级协同解决上述瓶颈：
 ```mermaid
 flowchart TB
     Game["The Sims 4 (CPython 3.7.0 x64 模拟主循环)"] --> Bridge["simturbo_l1 桥接层与异常熔断器"]
-    Bridge --> Native["simturbo_native_x64.pyd (10 个 C++23 命名模块 / AVX2 / 45 项导出)"]
+    Bridge --> Native["simturbo_native_x64.pyd (10 个 C++23 命名模块 / AVX2 / 48 项导出)"]
     Bridge --> Coexist["双向软检测共存层 (SFU v3 / Unclogger)"]
 
     subgraph NativeCore["C++23 + AVX2 原生运行时"]
@@ -142,11 +142,11 @@ flowchart TB
 | **科珀代尔高中（3,642 物体，54 分钟长测）** | 空预约快路径命中 / 剪枝候选数 | `0` / `0` | **`5,636,654`** / **`177,971`** | **零预约对象分配** |
 | **住宅地段（26 分钟，20,775 活跃帧）** | 全程 / 1倍速 `Zone.update` 均耗时 | — | **`6.11 ms` / `2.98 ms`**（`P50 < 2 ms`） | **`>= 33 ms` 帧仅 3.1%** |
 
-### B. 19 项可复现 CPython 3.7.0 微基准测试（`v1.0.0`）
+### B. 19 项可复现 CPython 3.7.0 微基准测试（`v1.0.1`）
 
 均运行于游戏内嵌 CPython 3.7.0 解释器，可通过 `tests/test_simturbo_all.py` 完整复现：
 
-| 基准项 | 测试负载（精确语义等价验证通过） | 原版 / Py 基线 | SimTurbo `v1.0.0` | 加速倍率 |
+| 基准项 | 测试负载（精确语义等价验证通过） | 原版 / Py 基线 | SimTurbo `v1.0.1` | 加速倍率 |
 | :--- | :--- | ---: | ---: | :---: |
 | **Bench A** | `configparser.read` 高频重复读取（×1,500） | `669.8 ms` | **`7.7 ms`** | **87.2×** |
 | **Bench B** | `@cached_test` 装饰器分发（×60k） | `31.7 ms` | **`15.0 ms`** | **2.11×** |
@@ -168,18 +168,18 @@ flowchart TB
 | **Bench R** | `ScriptObject.super_affordances`（20 互动 × 60k） | `127.8 ms` | **`21.8 ms`** | **5.88×** |
 | **Bench S** | `PostureManifestEntry.intersect` 记忆化（×150k） | `88.1 ms` | **`16.9 ms`** | **5.21×** |
 
-> 全部 45 项原生导出均通过 5,000 – 10,000 次循环的 CPython 引用计数归零校验（无内存泄漏）。微基准衡量独立子系统吞吐提升，整帧实际改善幅度取决于地段密度、第三方模组数量与 CPU 单核性能。
+> 全部 48 项原生导出均通过 5,000 – 10,000 次循环的 CPython 引用计数归零校验（无内存泄漏）。微基准衡量独立子系统吞吐提升，整帧实际改善幅度取决于地段密度、第三方模组数量与 CPU 单核性能。
 
 ---
 
 ## 安装与使用
 
 ### 运行环境要求
-- Windows 10 / 11（64 位），处理器需支持 AVX2 指令集（Intel Haswell 2013+ / AMD Ryzen 全系）
+- Windows 10 / 11（64 位），采用 `/MT` 静态链接零运行库依赖；推荐支持 AVX2 指令集的处理器（Intel Haswell 2013+ / AMD Ryzen 全系），若检测到旧款非 AVX2 处理器将通过运行时 CPUID 安全回退至纯 Python 加速层而不崩溃
 - 《模拟人生 4》（支持全部 18 种官方语言版本）
 
 ### 安装步骤
-1. 前往 [Releases 页面](https://github.com/SupersetFish/SimTurbo/releases/latest) 下载 `SimTurbo_v1.0.0.zip`。
+1. 前往 [Releases 页面](https://github.com/SupersetFish/SimTurbo/releases/latest) 下载 `SimTurbo_v1.0.1.zip`。
 2. 解压至 `文档\Electronic Arts\The Sims 4\Mods\`，确保 `.ts4script` 与 `.pyd` 位于 `Mods` 下**最多 1 层子文件夹内**：
    ```text
    文档\Electronic Arts\The Sims 4\Mods\
@@ -208,7 +208,7 @@ flowchart TB
 
 ## 兼容性与共存机制
 
-SimTurbo `v1.0.0` 为独立一体化方案，推荐单独挂载使用。若同时存在其他时间轴调度类模组，内置双向软检测会在任意加载顺序下自动避让：
+SimTurbo `v1.0.1` 为独立一体化方案，推荐单独挂载使用。若同时存在其他时间轴调度类模组，内置双向软检测会在任意加载顺序下自动避让：
 
 | 模组组合 | SimTurbo 自动行为 | `simturbo.status` 状态标识 |
 | :--- | :--- | :--- |

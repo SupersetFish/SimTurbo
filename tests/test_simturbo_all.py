@@ -364,7 +364,7 @@ def test_1_native_load_and_profiler():
     assert_true(mod is not None, "L2 native simturbo_native_x64.pyd failed to load: " + get_native_status())
     ver, feat, threads = mod.get_build_info()
     assert_true(
-        ver == "1.0.0" and "C++23" in feat and "AVX2" in feat and "AOP" in feat and "Pacing" in feat and "Watchdog" in feat and threads >= 1,
+        ver == "1.0.1" and "C++23" in feat and "AVX2" in feat and "AOP" in feat and "Pacing" in feat and "Watchdog" in feat and threads >= 1,
         "Unexpected build info: " + str((ver, feat, threads)),
     )
 
@@ -1830,7 +1830,7 @@ def test_14_l30_native_graph_shortest_path():
     nat = load_native(force_retry=True)
     assert_true(nat is not None and hasattr(nat, "fast_shortest_path_gen"), "Native fast_shortest_path_gen must exist!")
     ver, _, _ = nat.get_build_info()
-    assert_eq(ver, "1.0.0", "Native module version must be 1.0.0")
+    assert_eq(ver, "1.0.1", "Native module version must be 1.0.1")
 
     # 载入 EA 真实 core.zip -> algos.Path & algos.shortest_path_gen 进行 100% 黄金对照（CI 环境使用参考实现）
     algos = _load_algos_or_reference()
@@ -2502,12 +2502,12 @@ def test_18_v40_timeline_engine_and_coexist():
     b_vip = nat.pacing_compute_budget(1, 100, 33.0)
     assert_true(b_vip >= 36.0, "Player VIP burst must raise budget >= 36ms, got {}".format(b_vip))
 
-    # 防饿死周期脉冲：重置后喂 6 帧未完成 -> 第 6 帧触发 32ms 排空脉冲
+    # 防饿死周期脉冲：重置后喂 6 帧未完成 -> 第 6 帧触发高于稳态 maxMs(32ms) 的 38ms 排空脉冲
     nat.pacing_reset()
     for _ in range(6):
         nat.pacing_record_tick(22.0, 0)
     b_pulse = nat.pacing_compute_budget(1, 80, 33.0)
-    assert_eq(b_pulse, 32.0, "6th consecutive unfinished tick must fire 32ms anti-starve pulse")
+    assert_eq(b_pulse, 38.0, "6th consecutive unfinished tick at 1x must fire 38ms anti-starve pulse (> maxMs 32ms)")
     p_st = nat.pacing_get_stats()
     assert_true(p_st[3] >= 1, "antiStarvePulses counter must increment")
 
@@ -2596,6 +2596,590 @@ def test_18_v40_timeline_engine_and_coexist():
 
     timeline_engine.reset_state()
     print("  PASS Test 18: 4.0 TimelineEngine (C++23 Adaptive Pacing + Deterministic Watchdog + Culprit Diag + SFU/Unclogger Coexist).")
+
+
+def test_19_v101_audit_regressions():
+    print("[Test 19] Running v1.0.1 Static Audit Full P0/P1/P2 Regression Suite...")
+    import array
+    import collections
+    import gc
+    from simturbo_l1 import (
+        autonomy_pruner,
+        broadcaster_accel,
+        cache_accel,
+        env_score_accel,
+        hotpath_accel,
+        ini_cache,
+        npc_lod,
+        posture_accel,
+        posture_graph_accel,
+        reservation_accel,
+        sim_filter_accel,
+        timeline_engine,
+    )
+    from simturbo_l1.config import CONFIG
+    from simturbo_l1.native_bridge import get_loaded_native, get_native
+
+    nat = get_native()
+    assert_true(nat is not None, "Native module must be loaded for Test 19")
+    CONFIG.enabled = True
+
+    # 19a: reservation_accel 多部件家具 (self.parts) + 自定义 kwargs + 迭代中 WeakSet 绝不误短路/误替换
+    orig_res_mod = sys.modules.get("reservation.reservation_mixin")
+    orig_rr_mod = sys.modules.get("reservation.reservation_result")
+    orig_rhb_mod = sys.modules.get("reservation.reservation_handler_basic")
+    orig_go_mod = sys.modules.get("objects.game_object")
+    try:
+        res_true_tok = object()
+        fallback_calls = [0]
+
+        class FakeBasicHandler(object):
+            def __init__(self, inter=None):
+                self._reservation_interaction = inter
+
+        class FakeAllPartsHandler(FakeBasicHandler):
+            pass
+
+        class FakeResMixin(object):
+            def __init__(self, parts=()):
+                self._reservation_handlers = ()
+                self.parts = parts
+
+            def may_reserve(self, reserver, *args, reservation_handler=None, _from_reservation_call=False, **kwargs):
+                fallback_calls[0] += 1
+                return "ORIG_MAY_RESERVE"
+
+            def remove_reservation_handler(self, reservation_handler):
+                if isinstance(self._reservation_handlers, weakref.WeakSet):
+                    self._reservation_handlers.discard(reservation_handler)
+
+        class FakeGameObj(FakeResMixin):
+            def __init__(self, parts=()):
+                super().__init__(parts=parts)
+                self.children = ()
+
+            def may_reserve(self, sim, *args, **kwargs):
+                return FakeResMixin.may_reserve(self, sim, *args, **kwargs)
+
+        m_res_pkg = types.ModuleType("reservation")
+        m_rm = types.ModuleType("reservation.reservation_mixin")
+        m_rm.ReservationMixin = FakeResMixin
+        m_rr = types.ModuleType("reservation.reservation_result")
+        m_rr.ReservationResult = types.SimpleNamespace(TRUE=res_true_tok)
+        m_rhb = types.ModuleType("reservation.reservation_handler_basic")
+        m_rhb.ReservationHandlerBasic = FakeBasicHandler
+        m_go = types.ModuleType("objects.game_object")
+        m_go.GameObject = FakeGameObj
+
+        sys.modules["reservation"] = m_res_pkg
+        sys.modules["reservation.reservation_mixin"] = m_rm
+        sys.modules["reservation.reservation_result"] = m_rr
+        sys.modules["reservation.reservation_handler_basic"] = m_rhb
+        sys.modules["objects.game_object"] = m_go
+
+        prev_res_inst = reservation_accel._INSTALLED
+        reservation_accel._INSTALLED = False
+        reservation_accel.install()
+
+        # 单件空对象无参数 -> O(1) 短路返回 TRUE
+        single_obj = FakeResMixin(parts=())
+        assert_true(single_obj.may_reserve(object()) is res_true_tok)
+        assert_eq(fallback_calls[0], 0)
+        # 多部件家具（如双人床/餐桌）绝不能走空预约短路！
+        multipart_obj = FakeResMixin(parts=(object(), object()))
+        assert_eq(multipart_obj.may_reserve(object()), "ORIG_MAY_RESERVE")
+        assert_eq(fallback_calls[0], 1)
+        # 自定义 kwargs 或非 Basic 子类 handler 绝不能走短路！
+        assert_eq(single_obj.may_reserve(object(), ignore_sim_is_actor=True), "ORIG_MAY_RESERVE")
+        assert_eq(single_obj.may_reserve(object(), reservation_handler=FakeAllPartsHandler()), "ORIG_MAY_RESERVE")
+        assert_eq(fallback_calls[0], 3)
+        # 迭代中的 WeakSet 绝不可被替换为 ()
+        ws = weakref.WeakSet()
+        dummy_h = FakeBasicHandler()
+        ws._iterating.add(object())
+        single_obj._reservation_handlers = ws
+        single_obj.remove_reservation_handler(dummy_h)
+        assert_true(single_obj._reservation_handlers is ws, "Iterating WeakSet must not be replaced")
+        ws._iterating.clear()
+        single_obj.remove_reservation_handler(dummy_h)
+        assert_eq(single_obj._reservation_handlers, (), "Idle empty WeakSet must be reclaimed to ()")
+        reservation_accel._INSTALLED = prev_res_inst
+    finally:
+        for k, v in (
+            ("reservation.reservation_mixin", orig_res_mod),
+            ("reservation.reservation_result", orig_rr_mod),
+            ("reservation.reservation_handler_basic", orig_rhb_mod),
+            ("objects.game_object", orig_go_mod),
+        ):
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    # 19b: 统一 AOP ID 源零碰撞 + AffordanceObjectPair.__init__ 外部覆写感知 + init kwarg 保护
+    nat.sync_aop_id_counter(120)
+    assert_eq(nat.get_aop_id_counter(), 120)
+    assert_eq(nat.next_aop_id(), 120)
+    assert_eq(nat.get_aop_id_counter(), 121)
+
+    class FakeAop19(object):
+        def __init__(self, aff, target, sa, si, **kwargs):
+            self.affordance = aff
+            self._target = weakref.ref(target) if target is not None else None
+            self.super_affordance = sa
+            self.super_interaction = si
+            self.aop_id = nat.next_aop_id()
+            self._kwargs = dict(kwargs)
+            self._from_py_init = True
+
+    orig_init_19 = FakeAop19.__dict__["__init__"]
+    gen_calls_19 = [0]
+
+    class FakeSi19(object):
+        rallyable = False
+        only_available_as_rally = False
+        allow_forward_from_inventory = True
+
+        @classmethod
+        def generate_aop(cls, target, context, **kwargs):
+            gen_calls_19[0] += 1
+            return FakeAop19(cls, target, cls, None, **kwargs)
+
+        @classmethod
+        def potential_interactions(cls, target, context, **kwargs):
+            yield cls.generate_aop(target, context, **kwargs)
+
+    FakeSi19.potential_interactions = nat.make_fast_potential_interactions(
+        FakeAop19,
+        1,
+        FakeSi19.__dict__["potential_interactions"].__func__,
+        FakeSi19.__dict__["generate_aop"].__func__,
+        None,
+        orig_init_19,
+    )
+    class _WeakTarget19(object):
+        def ref(self):
+            return weakref.ref(self)
+    t19 = _WeakTarget19()
+    ctx19 = types.SimpleNamespace(sim=object(), source=1)
+    # 交替由 C++ 直构与 Python next_aop_id 产生，ID 严格单调递增无任何碰撞
+    aop_c1 = list(FakeSi19.potential_interactions(t19, ctx19))[0]
+    id_py = nat.next_aop_id()
+    aop_c2 = list(FakeSi19.potential_interactions(t19, ctx19))[0]
+    assert_eq((aop_c1.aop_id, id_py, aop_c2.aop_id), (121, 122, 123))
+    assert_eq(gen_calls_19[0], 0)
+    # 若外部 Mod 替换 FakeAop19.__init__，自动安全退回 generate_aop 路径执行自定义 __init__
+    def patched_init(self, aff, target, sa, si, **kwargs):
+        orig_init_19(self, aff, target, sa, si, **kwargs)
+        self._mod_init_ran = True
+    FakeAop19.__init__ = patched_init
+    aop_mod = list(FakeSi19.potential_interactions(t19, ctx19))[0]
+    assert_true(getattr(aop_mod, "_mod_init_ran", False) is True)
+    assert_eq(gen_calls_19[0], 1)
+
+    # 19c: config.record_stat 未装 Profiler 时绝不触发失败 import 扫描全盘
+    saved_prof = sys.modules.pop("simturbo_profiler.metrics", None)
+    import_attempts = [0]
+
+    class _ImportProbe(object):
+        def find_spec(self, fullname, path, target=None):
+            if fullname.startswith("simturbo_profiler"):
+                import_attempts[0] += 1
+            return None
+
+    probe = _ImportProbe()
+    sys.meta_path.insert(0, probe)
+    try:
+        for _ in range(200):
+            CONFIG.record_stat("_test19_zero_import", 1)
+        assert_eq(import_attempts[0], 0, "record_stat must NEVER trigger sys.meta_path import when Profiler is absent")
+    finally:
+        sys.meta_path.remove(probe)
+        if saved_prof is not None:
+            sys.modules["simturbo_profiler.metrics"] = saved_prof
+
+    # 19d: CONFIG.enabled = False 后，各清理函数仍通过 get_loaded_native() 真实清空全部 C++ 缓存
+    nat.clear_spatial_registry()
+    class _DummyObj19(object):
+        def __init__(self, oid):
+            self.id = oid
+            self.is_sim = False
+            self.crafting_component = None
+            self.children = ()
+            self.inventory_component = None
+            self.definition = types.SimpleNamespace(id=501)
+            self.position = types.SimpleNamespace(x=1.0, z=2.0)
+            self.level = 0
+            self.is_outside = False
+            self.in_use = False
+            self.state_component = None
+    objs19 = [_DummyObj19(i) for i in range(10)]
+    sim19 = types.SimpleNamespace(position=types.SimpleNamespace(x=0.0, z=0.0))
+    nat.prune_candidates_direct(objs19, sim19, None, 2)
+    assert_true(nat.get_spatial_registry_stats()[0] > 0)
+    nat.pacing_record_tick(15.0, 1, 1)
+    assert_true(nat.pacing_get_stats()[0] > 0)
+    CONFIG.enabled = False
+    try:
+        assert_true(get_native() is None)
+        assert_true(get_loaded_native() is nat)
+        autonomy_pruner.clear_spatial_registry()
+        hotpath_accel.clear_hotpath_caches()
+        timeline_engine.reset_state()
+        assert_eq(nat.get_spatial_registry_stats()[0], 0, "Spatial registry must be cleared even when CONFIG.enabled=False")
+        assert_eq(nat.pacing_get_stats()[0], 0, "Pacing controller must be reset even when CONFIG.enabled=False")
+    finally:
+        CONFIG.enabled = True
+
+    # 19e: timeline_engine 双 Timeline 不乒乓全扫 + simulate 异常绝不双跑 orig_update
+    refresh_hits = [0]
+    orig_refresh = timeline_engine.refresh_coexist_state
+    def _counted_refresh():
+        refresh_hits[0] += 1
+        return None, None
+    timeline_engine.refresh_coexist_state = _counted_refresh
+    timeline_engine._SEEN_WD_TL_IDS.clear()
+    timeline_engine._COEXIST_WATCHDOG = None
+    try:
+        tl_a = types.SimpleNamespace(now=1, heap=[])
+        tl_b = types.SimpleNamespace(now=1, heap=[])
+        w_sim = timeline_engine._make_watchdog_simulate(lambda self, until, *a, **kw: True)
+        for _ in range(50):
+            w_sim(tl_a, 10)
+            w_sim(tl_b, 10)
+        assert_eq(refresh_hits[0], 2, "Alternating sim/wall timelines must only scan coexist once per timeline, got {}".format(refresh_hits[0]))
+    finally:
+        timeline_engine.refresh_coexist_state = orig_refresh
+
+    orig_upd_calls = [0]
+    def _orig_upd(self, time_slice=True):
+        orig_upd_calls[0] += 1
+    def _exploding_simulate(until, max_time_ms=None):
+        raise RuntimeError("boom_in_sim")
+    fake_svc = types.SimpleNamespace(
+        game_clock_service=lambda: types.SimpleNamespace(now=lambda: 100, clock_speed=1),
+        server_clock_service=lambda: types.SimpleNamespace(now=lambda: 100),
+    )
+    fake_ts = types.SimpleNamespace(
+        sim_timeline=types.SimpleNamespace(heap=[], simulate=_exploding_simulate),
+        wall_clock_timeline=types.SimpleNamespace(heap=[], simulate=lambda now: True),
+        MAX_TIME_SLICE_MILLISECONDS=33.0,
+    )
+    timeline_engine._COEXIST_PACING = None
+    w_upd = timeline_engine._make_pacing_update(_orig_upd, fake_svc, None)
+    boom_raised = False
+    try:
+        w_upd(fake_ts, time_slice=True)
+    except RuntimeError as ex:
+        boom_raised = (str(ex) == "boom_in_sim")
+    assert_true(boom_raised, "Exception inside sim_timeline.simulate must propagate")
+    assert_eq(orig_upd_calls[0], 0, "Exception inside simulate must NEVER re-run orig_update")
+
+    # 19f: FastCache kwMarker 哨兵防投毒 + kwargs 无序规范 + skip_cache_once 无条件清缓存 + del cache_version
+    mc19 = types.SimpleNamespace(
+        skip_cache=False,
+        skip_cache_once=False,
+        global_cache_version=1,
+        all_cached_functions=weakref.WeakSet(),
+    )
+    fc_calls = [0]
+    def _raw_fc(test, *args, **kwargs):
+        fc_calls[0] += 1
+        return ("RES", args, tuple(sorted(kwargs.items())), fc_calls[0])
+    fc_wrap = nat.make_fast_cached_test(_raw_fc, mc19)
+    class _HashableTest19(object):
+        def qualifies_for_cache_clear(self):
+            return False
+    t_obj = _HashableTest19()
+    r_pos = fc_wrap(t_obj, "a", 1)
+    r_kw1 = fc_wrap(t_obj, a=1, b=2)
+    r_kw2 = fc_wrap(t_obj, b=2, a=1)
+    assert_true(r_pos != r_kw1, "Positional ('a', 1) must NOT collide with keyword a=1")
+    assert_eq(r_kw1, r_kw2, "Reordered kwargs (a=1,b=2) vs (b=2,a=1) must hit same cache entry")
+    assert_eq(fc_calls[0], 2)
+    # skip_cache_once 即使 qualifies_for_cache_clear()==False 也必须无条件清缓存并置 False
+    mc19.skip_cache_once = True
+    r_kw3 = fc_wrap(t_obj, a=1, b=2)
+    assert_eq(mc19.skip_cache_once, False)
+    assert_eq(fc_calls[0], 3, "skip_cache_once must clear cache unconditionally")
+    assert_true(r_kw3 != r_kw1)
+    # del cache_version 必须抛 AttributeError，绝不抛 SystemError
+    del_err = None
+    try:
+        del fc_wrap.cache_version
+    except Exception as ex:
+        del_err = type(ex)
+    assert_true(del_err is AttributeError, "del cache_version must raise AttributeError, got {}".format(del_err))
+    # maxsize 不可哈希键不误驱逐有效项
+    f_lim = nat.make_fast_cached(lambda x: x, mc19, 1)
+    assert_eq(f_lim("keep"), "keep")
+    assert_eq(f_lim(["unhashable"]), ["unhashable"])
+    assert_eq(len(f_lim.cache), 1, "Unhashable lookup must not evict valid maxsize=1 entry")
+
+    # 19g: FastDispatch CompoundTestList 收缩安全 + 非 list 无 SystemError + 空组不误短路 + 只读数据描述符 + KeyError
+    class FakeTR19(object):
+        def __init__(self, r, msg=""):
+            self.result = r
+            self.msg = msg
+        def __bool__(self):
+            return bool(self.result)
+    FakeTR19.TRUE = FakeTR19(True, "TRUE")
+    ctl_run = nat.make_fast_compound_test_list_run(FakeTR19.TRUE, FakeTR19, lambda s, r, *a, **kw: FakeTR19.TRUE)
+    # 收缩安全
+    shrinking = [["t1", "t2"]]
+    def _shrink_res(t):
+        shrinking[0].clear()
+        return FakeTR19.TRUE
+    assert_true(bool(ctl_run(shrinking, _shrink_res)))
+    # 非 list 可迭代容器
+    class CustomIter19(object):
+        def __iter__(self):
+            yield ["ok"]
+    assert_true(bool(ctl_run(CustomIter19(), lambda t: FakeTR19.TRUE)))
+    # 空组语义：[[fail], [], [pass]] 绝不能把 [] 误当成功而提前返回 fail！
+    res_empty_mid = ctl_run([["fail"], [], ["pass"]], lambda t: FakeTR19(True, "PASS") if t == "pass" else FakeTR19(False, "FAIL"))
+    assert_eq((res_empty_mid.result, res_empty_mid.msg), (True, "PASS"), "[[fail], [], [pass]] must reach third group and return PASS")
+    res_empty_end = ctl_run([["fail"], []], lambda t: FakeTR19(False, "FAIL"))
+    assert_eq((res_empty_end.result, res_empty_end.msg), (False, "FAIL"), "[[fail], []] must preserve FAIL")
+    # 只读数据描述符（FastChainedAttrDescr / FastSimEnumDescr）拒绝赋值
+    class FakeRoObj(object):
+        val = nat.make_fast_chained_attr_descr("_a", "_b", lambda s: None)
+    ro_inst = FakeRoObj()
+    ro_err = None
+    try:
+        ro_inst.val = 123
+    except Exception as ex:
+        ro_err = type(ex)
+    assert_true(ro_err is AttributeError, "FastChainedAttrDescr must reject assignment with AttributeError")
+    # FastEnumDictItems 缺 _key_type 抛 KeyError
+    ed_items = nat.make_fast_enumdict_items()
+    bad_ed = types.SimpleNamespace(_key_maps={}, _key_type=int, _values=[], _enumdict__unset=object())
+    ed_err = None
+    try:
+        ed_items(bad_ed)
+    except Exception as ex:
+        ed_err = type(ex)
+    assert_true(ed_err is KeyError, "FastEnumDictItems missing _key_type must raise KeyError")
+
+    # 19h: FastEvalKernel GrabServing commodity_flags 多态 + defaultdict EventManagerService 快路径
+    sat_descr = nat.make_fast_satisfies_active_desire()
+    class GrabServingFake(object):
+        _commodity_flags = frozenset(("OLD_EMPTY",))
+        @property
+        def commodity_flags(self):
+            return frozenset(("HUNGER_DYNAMIC",))
+    fake_aop_gs = types.SimpleNamespace(affordance=GrabServingFake())
+    fake_sia = types.SimpleNamespace(
+        _formerly_scored_motives=frozenset(),
+        _actively_scored_motives=frozenset(("HUNGER_DYNAMIC",)),
+    )
+    assert_true(sat_descr(fake_sia, fake_aop_gs) is True, "_satisfies_active_desire must honor overridden commodity_flags")
+
+    orig_ev_calls = [0]
+    def _orig_ev(self, sim_info, ev_type, custom_keys=(), **kw):
+        orig_ev_calls[0] += 1
+    ev_descr = nat.make_fast_event_process_test_event(_orig_ev)
+    dd_map = collections.defaultdict(set)
+    fake_ems = types.SimpleNamespace(_test_event_callback_map=dd_map)
+    ev_descr(fake_ems, None, "EV_UNSUBSCRIBED")
+    assert_eq(orig_ev_calls[0], 0, "defaultdict(set) with no subscriber must hit O(1) fast path")
+    assert_eq(len(dd_map), 0, "Fast path must NOT trigger defaultdict.__missing__ and pollute map")
+    dd_map[("EV_SUBSCRIBED", None)].add(object())
+    ev_descr(fake_ems, None, "EV_SUBSCRIBED")
+    assert_eq(orig_ev_calls[0], 1, "Subscribed event in defaultdict(set) must call orig")
+
+    # 19i: PostureHeuristic NaN 不毒化 AVX2 + 无效 viaMode 校验
+    nan = float("nan")
+    d_nan = nat.min_euclidean_distance_points(
+        array.array("d", [0.0]), array.array("d", [0.0]), array.array("d", [0.0]),
+        array.array("d", [nan, 3.0, nan, 10.0, 20.0]),
+        array.array("d", [nan, 4.0, nan, 0.0, 0.0]),
+        array.array("d", [0.0, 0.0, 0.0, 0.0, 0.0]),
+        3.0,
+    )
+    assert_true(abs(d_nan - 5.0) < 1e-12, "NaN points must NOT poison AVX2 min distance, got {}".format(d_nan))
+    vm_err = None
+    try:
+        nat.compute_posture_heuristics_batch([], {}, set(), 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, None, None, None, 1.0, 3.0)
+    except Exception as ex:
+        vm_err = type(ex)
+    assert_true(vm_err is ValueError, "Invalid viaMode=99 must raise ValueError")
+
+    # 19j: LotSpatialRegistry 高位 64 位无符号 ID + 弱引用自动 GC 驱逐防 ABA + 私有归属豁免
+    nat.clear_spatial_registry()
+    high_id = (1 << 63) + 123456789
+    owned_obj = _DummyObj19(high_id + 999)
+    owned_obj.position = types.SimpleNamespace(x=999.0, z=999.0)
+    owned_obj.ownership_component = types.SimpleNamespace(get_sim_owner_id=lambda: 42)
+    pref_obj = _DummyObj19(high_id)
+    pref_obj.position = types.SimpleNamespace(x=888.0, z=888.0)
+    bulk_objs = [_DummyObj19(1000 + i) for i in range(10)]
+    for idx, o in enumerate(bulk_objs):
+        o.position = types.SimpleNamespace(x=float(idx), z=0.0)
+    kept_19j, pruned_19j = nat.prune_candidates_direct(bulk_objs + [pref_obj, owned_obj], sim19, {high_id}, 2)
+    assert_true(pref_obj in kept_19j, "High uint64 (>=2^63) preferred ID must be exempt")
+    assert_true(owned_obj in kept_19j, "Owned furniture (get_sim_owner_id() != 0) must be exempt in C++ SoA")
+    assert_eq(pruned_19j, 8)
+    # 弱引用自动回收：释放对象引用并 GC 后，活跃槽位自动下降（彻底消灭 ABA）
+    del o, kept_19j, bulk_objs, pref_obj, owned_obj
+    gc.collect()
+    assert_eq(nat.get_spatial_registry_stats()[0], 0, "Weakref GC callback must automatically reclaim all dead SoA slots")
+
+    # 19k: TimelineEngine UTF-8 中文安全截断 + 暂停不洗零 EWMA + 暂停期 VIP 延迟生效 + 3x 脉冲 + Alt-Tab 防误杀
+    nat.watchdog_reset()
+    long_zh = "中文互动诊断测试" * 40  # 远超 200 字节边界
+    nat.watchdog_record_culprit(1, long_zh, long_zh, long_zh, 40, 1234.5)
+    _, _, _, _, diag_recs = nat.watchdog_get_diagnostics()
+    assert_eq(len(diag_recs), 1)
+    assert_true(diag_recs[0][1].startswith("中文互动"), "UTF-8 safe truncation must preserve valid Chinese text without UnicodeDecodeError")
+
+    nat.pacing_reset()
+    for _ in range(10):
+        nat.pacing_record_tick(40.0, 1, 1)
+    ewma_before_pause = nat.pacing_get_stats()[4]
+    nat.pacing_compute_budget(0, 50, 33.0)  # 进入暂停
+    nat.pacing_notify_player_burst(1500.0)  # 暂停期下发玩家指令
+    for _ in range(20):
+        nat.pacing_record_tick(0.1, 1, 0)   # 暂停帧绝不能洗零 EWMA
+    assert_eq(nat.pacing_get_stats()[4], ewma_before_pause, "Paused frames must NOT decay EWMA toward 0")
+    b_resume = nat.pacing_compute_budget(1, 50, 33.0)
+    assert_true(b_resume >= 36.0, "Player burst queued during pause must activate on resume, got {}".format(b_resume))
+    nat.pacing_reset()
+    for _ in range(6):
+        nat.pacing_record_tick(30.0, 0, 3)
+    assert_eq(nat.pacing_compute_budget(3, 80, 33.0), 52.0, "3x anti-starve pulse must be maxMs(46)+6=52ms")
+    # Alt-Tab 单帧 4000ms 尖刺 + 两帧 30ms 不误杀 STALL_MS
+    nat.watchdog_reset()
+    assert_eq(nat.watchdog_eval_tick(555, 0, 999, 100, 4000.0)[0], 0)
+    assert_eq(nat.watchdog_eval_tick(555, 0, 999, 100, 30.0)[0], 0)
+    v_alt, _, ms_alt = nat.watchdog_eval_tick(555, 0, 999, 100, 30.0)
+    assert_eq(v_alt, 0, "Single 4000ms Alt-Tab spike must be capped to 1000ms and not false-trigger STALL_MS")
+    assert_true(ms_alt <= 1061.0)
+
+    # 19l: FastSuperAffordances 识别自定义 is_affordance_available + FastPairMemo 类型区分
+    std_avail_impl = nat.make_fast_is_affordance_available(lambda cls, context=None: True)
+    class _BaseAff19(object):
+        debug = False
+        cheat = False
+        is_affordance_available = std_avail_impl
+    class _CustomAff19(_BaseAff19):
+        @classmethod
+        def is_affordance_available(cls, context=None):
+            return False
+    orig_sa19_calls = [0]
+    def _orig_sa19(cls, inst, context=None):
+        orig_sa19_calls[0] += 1
+        yield "FROM_ORIG"
+    class _ObjStdSa(object):
+        _super_affordances = (_BaseAff19,)
+    class _ObjCustSa(object):
+        _super_affordances = (_BaseAff19, _CustomAff19)
+    fast_sa_descr = nat.make_fast_super_affordances(_orig_sa19, std_avail_impl)
+    _ObjStdSa.super_affordances = fast_sa_descr
+    _ObjCustSa.super_affordances = fast_sa_descr
+    assert_eq(list(_ObjStdSa.super_affordances()), [_BaseAff19])
+    assert_eq(orig_sa19_calls[0], 0, "Standard FastIsAffordanceAvail class must hit static cache")
+    assert_eq(list(_ObjCustSa.super_affordances()), ["FROM_ORIG"])
+    assert_eq(orig_sa19_calls[0], 1, "Custom overridden is_affordance_available must fall back to orig")
+
+    pair_calls = [0]
+    class _PairBox(object):
+        def __init__(self, v):
+            self.v = v
+        def __eq__(self, o):
+            return getattr(o, "v", None) == self.v
+        def __hash__(self):
+            return hash(self.v)
+        def intersect(self, other):
+            pair_calls[0] += 1
+            return (type(self).__name__, type(other).__name__)
+    class _PairSub(_PairBox):
+        pass
+    _PairBox.intersect = nat.make_fast_pair_memo(_PairBox.__dict__["intersect"], 64)
+    assert_eq(_PairBox(1).intersect(_PairBox(2)), ("_PairBox", "_PairBox"))
+    assert_eq(_PairSub(1).intersect(_PairBox(2)), ("_PairSub", "_PairBox"), "FastPairMemo must distinguish subclasses with equal values")
+    assert_eq(pair_calls[0], 2)
+
+    # 19m: ini_cache 多文件合并语义 + write() 后即时一致
+    ini_cache.clear_ini_cache()
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "a.ini")
+        fb = os.path.join(td, "b.ini")
+        with open(fa, "w", encoding="utf-8") as f:
+            f.write("[SecA]\nk1 = v1\n")
+        with open(fb, "w", encoding="utf-8") as f:
+            f.write("[SecB]\nk2 = v2\n")
+        # 预热两个快照
+        cp_warm = configparser.ConfigParser()
+        cp_warm.read(fb, encoding="utf-8")
+        # 顺序合并读取 a.ini 与 b.ini，必须同时保留 SecA 和 SecB！
+        cp_merge = configparser.ConfigParser()
+        cp_merge.read(fa, encoding="utf-8")
+        cp_merge.read(fb, encoding="utf-8")
+        assert_true(cp_merge.has_section("SecA") and cp_merge.has_section("SecB"), "Sequential cp.read(a); cp.read(b) must merge both sections")
+        # 同毫秒覆写等长内容并调用 write()，立刻重读必须看到新值
+        cp_w = configparser.ConfigParser()
+        cp_w.read(fa, encoding="utf-8")
+        cp_w.set("SecA", "k1", "v9")
+        with open(fa, "w", encoding="utf-8") as f:
+            cp_w.write(f)
+        cp_after = configparser.ConfigParser()
+        cp_after.read(fa, encoding="utf-8")
+        assert_eq(cp_after.get("SecA", "k1"), "v9", "Read immediately after write() must reflect updated value")
+
+    # 19n: env_score 浅拷贝隔离 + broadcaster 无坐标物体保留 + posture_graph 连续 throw 栈平衡 + npc_lod 同家庭宠物豁免
+    orig_res = ({"happy": 1.0}, 0.0, 1.0, ["item1"])
+    cloned = env_score_accel._clone_env_score_result(orig_res)
+    cloned[0]["happy"] = 999.0
+    cloned[3].append("mutated")
+    assert_eq(orig_res[0]["happy"], 1.0)
+    assert_eq(orig_res[3], ["item1"])
+
+    # broadcaster 无坐标物体 (has_pos=False) 经由 NaN 保守放行不被误裁
+    hit_o, hit_b, sk_nan = nat.filter_broadcaster_batch(
+        array.array("d", [float("nan"), 100.0]),
+        array.array("d", [float("nan"), 100.0]),
+        bytearray([1, 1]),
+        array.array("d", [0.0]),
+        array.array("d", [0.0]),
+        array.array("d", [25.0]),
+        bytearray([0x01 | 0x04]),
+    )
+    assert_eq(hit_o, [0], "Object with NaN/missing coordinates must be conservatively retained by AVX2 broadcaster")
+    assert_eq(sk_nan, 1)
+
+    # posture_graph _run_gen_with_ctx 连续两次 throw 保持栈严格平衡
+    def _double_throw_gen():
+        val = "start"
+        for i in range(4):
+            try:
+                yield val
+                val = "next_{}".format(i)
+            except ValueError as e:
+                val = "caught_{}".format(e)
+    posture_graph_accel._ACTIVE_PG_CTX.clear()
+    wrapped_g = posture_graph_accel._run_gen_with_ctx(_double_throw_gen(), ("right", {}))
+    assert_eq(next(wrapped_g), "start")
+    assert_eq(wrapped_g.throw(ValueError("e1")), "caught_e1")
+    assert_eq(wrapped_g.throw(ValueError("e2")), "caught_e2")
+    wrapped_g.close()
+    assert_eq(len(posture_graph_accel._ACTIVE_PG_CTX), 0, "_ACTIVE_PG_CTX stack must remain balanced after consecutive throws")
+
+    # npc_lod 同家庭不可选宠物豁免
+    fake_ts = types.SimpleNamespace(in_ticks=lambda: 1000)
+    active_human = types.SimpleNamespace(is_selectable=True, household_id=777, position=types.SimpleNamespace(x=0.0, z=0.0), level=0)
+    family_pet = types.SimpleNamespace(is_selectable=False, household_id=777, position=types.SimpleNamespace(x=80.0, z=0.0), level=0, queue=None)
+    new_ts, throttled = npc_lod.compute_lod_timespan(family_pet, active_human, fake_ts, lambda minutes=0: types.SimpleNamespace(in_ticks=lambda: 999999), lambda t: t)
+    assert_true(not throttled and new_ts is fake_ts, "Same-household non-selectable pets must NOT be throttled by npc_lod")
+
+    # sim_filter_accel minimum_filter_score=None 容错
+    none_score_term = types.SimpleNamespace(minimum_filter_score=None)
+    assert_true(sim_filter_accel._is_cheap_hard_gate(none_score_term) is False)
+
+    nat.clear_aop_pipeline_caches()
+    nat.clear_spatial_registry()
+    timeline_engine.reset_state()
+    print("  PASS Test 19: v1.0.1 Static Audit Full Regression Suite (14 groups / all P0+P1+P2 fixes verified).")
 
 
 # =====================================================================
@@ -3506,5 +4090,6 @@ if __name__ == "__main__":
     test_16_l30_frame_governor()
     test_17_v40_fast_aop_pipeline()
     test_18_v40_timeline_engine_and_coexist()
+    test_19_v101_audit_regressions()
     stage4_benchmarks()
-    print("\nALL 4 STAGES (SimTurbo v1.0.0 C++23 AVX2) PASSED 100%!")
+    print("\nALL 4 STAGES (SimTurbo v1.0.1 C++23 AVX2) PASSED 100%!")

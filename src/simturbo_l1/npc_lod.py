@@ -30,8 +30,12 @@ def compute_lod_timespan(owner, active_sim, orig_timespan, create_time_span_fn, 
     if owner is None or active_sim is None or owner is active_sim:
         return orig_timespan, False
 
-    # 玩家可控家庭成员绝不降频
+    # 玩家可控家庭成员及同家庭宠物/婴儿等成员一律绝不降频
     if getattr(owner, "is_selectable", False):
+        return orig_timespan, False
+    owner_hh = getattr(owner, "household_id", None)
+    active_hh = getattr(active_sim, "household_id", None)
+    if owner_hh and active_hh and owner_hh == active_hh:
         return orig_timespan, False
 
     # 正在执行玩家指派交互的 NPC 不降频
@@ -98,7 +102,7 @@ def install():
         return
 
     @functools.wraps(orig)
-    def _lod_create_full_autonomy_alarm(self, time_until_trigger):
+    def _lod_create_full_autonomy_alarm(self, time_until_trigger, *args, **kwargs):
         if CONFIG.is_active("npc_lod") and time_until_trigger is not None:
             try:
                 active_sim = services.get_active_sim()
@@ -111,7 +115,7 @@ def install():
                     CONFIG.record_stat("npc_lod_throttled", 1)
             except Exception:
                 CONFIG.record_error("npc_lod")
-        return orig(self, time_until_trigger)
+        return orig(self, time_until_trigger, *args, **kwargs)
 
     _lod_create_full_autonomy_alarm._simturbo_l1_lod = True
     _lod_create_full_autonomy_alarm._simturbo_l1_orig = orig

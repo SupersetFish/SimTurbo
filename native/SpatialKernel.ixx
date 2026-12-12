@@ -5,10 +5,14 @@ module;
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <thread>
 #include <utility>
@@ -71,34 +75,35 @@ public:
      * @brief 分配指定元素数量的 32 字节对齐内存。
      * @param elementCount 元素个数。
      */
-    explicit AlignedBuffer(std::size_t elementCount) noexcept
+    explicit AlignedBuffer(std::size_t elementCount)
     {
-        EnsureCapacity(elementCount);
+        if (!EnsureCapacity(elementCount))
+            throw std::bad_alloc {};
     }
 
     /**
      * @brief 确保缓冲容量不少于 elementCount；容量已足够时零分配原地复用。
      * @param elementCount 所需元素个数。
+     * @returns 分配或复用成功返回 true，OOM 返回 false。
      */
-    auto EnsureCapacity(std::size_t elementCount) noexcept -> void
+    [[nodiscard]] auto EnsureCapacity(std::size_t elementCount) noexcept -> bool
     {
         if (elementCount <= capacity)
         {
             count = elementCount;
-            return;
+            return true;
         }
         const auto newCap { std::bit_ceil(std::max<std::size_t>(elementCount, 64)) };
+        if (newCap > (std::numeric_limits<std::size_t>::max() / sizeof(T)))
+            return false;
         const auto bytes { newCap * sizeof(T) };
         auto* raw { static_cast<std::add_pointer_t<T>>(_aligned_malloc(bytes, alignmentBytes)) };
-        storage.reset(raw);
         if (raw == nullptr)
-        {
-            count = 0;
-            capacity = 0;
-            return;
-        }
+            return false;
+        storage.reset(raw);
         capacity = newCap;
         count = elementCount;
+        return true;
     }
 
     /**
@@ -225,12 +230,12 @@ struct BroadcasterBatchView
  * @param outHits 追加命中对的输出向量。
  * @returns 本区间内被超距短路跳过的配对数。
  */
-[[nodiscard]] inline auto FilterBroadcasterRangeAvx2(
+[[nodiscard]] auto FilterBroadcasterRangeAvx2(
     const BroadcasterBatchView& view,
     std::size_t startObj,
     std::size_t endObj,
     std::vector<BroadcasterHitPair>& outHits
-) noexcept -> std::uint64_t
+) -> std::uint64_t
 {
     const auto bcCount { view.bcFlags.size() };
     const auto* objXPtr { view.objX.data() };
@@ -281,7 +286,8 @@ struct BroadcasterBatchView
             const auto vDx { _mm256_sub_pd(vOx, vCx) };
             const auto vDz { _mm256_sub_pd(vOz, vCz) };
             const auto vDistSq { _mm256_add_pd(_mm256_mul_pd(vDx, vDx), _mm256_mul_pd(vDz, vDz)) };
-            const auto vMask { _mm256_cmp_pd(vDistSq, vRSq, _CMP_LE_OQ) };
+            // 使用 _CMP_NGT_UQ (!(distSq > rSq))：对 NaN 保守放行，与 Python `if dist_sq > r_sq: continue` 100% 等价
+            const auto vMask { _mm256_cmp_pd(vDistSq, vRSq, _CMP_NGT_UQ) };
             const auto hitBits { static_cast<unsigned int>(_mm256_movemask_pd(vMask)) };
 
             if (hitBits == 0)
@@ -322,7 +328,7 @@ struct BroadcasterBatchView
                 continue;
             const auto dx { objXPtr[i] - cx };
             const auto dz { objZPtr[i] - cz };
-            if ((dx * dx + dz * dz) <= rSq)
+            if (!((dx * dx + dz * dz) > rSq))
                 outHits.push_back({ static_cast<std::uint32_t>(i), bcIdx });
             else
                 ++skipped;
@@ -338,7 +344,7 @@ struct BroadcasterBatchView
  * @param parallelPairThreshold 启动多线程并行的最小配对数阈值。
  * @returns 汇总后的命中配对列表与跳过计数。
  */
-[[nodiscard]] inline auto FilterBroadcasterBatch(
+[[nodiscard]] auto FilterBroadcasterBatch(
     const BroadcasterBatchView& view,
     std::size_t parallelPairThreshold = 32768
 ) -> BroadcasterFilterResult
@@ -349,7 +355,11 @@ struct BroadcasterBatchView
     if (objCount == 0 || bcCount == 0)
         return result;
 
-    const auto totalPairs { objCount * bcCount };
+    const auto totalPairs {
+        (objCount > (std::numeric_limits<std::size_t>::max() / bcCount))
+            ? std::numeric_limits<std::size_t>::max()
+            : (objCount * bcCount)
+    };
     const auto hwThreads { std::max<unsigned int>(1U, std::thread::hardware_concurrency()) };
     const auto workerCount {
         (totalPairs >= parallelPairThreshold && objCount >= 256 && hwThreads >= 2U)
@@ -364,33 +374,46 @@ struct BroadcasterBatchView
         return result;
     }
 
-    // 多核无锁分片：每线程写入独立局部向量，完全避免锁竞争与伪共享
+    // 多核无锁分片：每线程写入独立局部向量，采用 std::jthread 保证异常时自动 join 绝不 terminate
     std::vector<std::vector<BroadcasterHitPair>> localHits(workerCount);
     std::vector<std::uint64_t> localSkipped(workerCount, 0);
-    std::vector<std::thread> workers {};
-    workers.reserve(workerCount - 1);
-
-    // 按 4 物体对齐切分，确保每个分片保持 AVX2 4 路对齐
-    const auto rawChunk { (objCount + workerCount - 1) / workerCount };
-    const auto alignedChunk { (rawChunk + 3) & ~std::size_t { 3 } };
-
-    for (std::size_t w { 1 }; w < workerCount; ++w)
+    std::vector<std::exception_ptr> localErrs(workerCount);
     {
-        const auto beginIdx { std::min(w * alignedChunk, objCount) };
-        const auto endIdx { std::min(beginIdx + alignedChunk, objCount) };
-        workers.emplace_back([&, w, beginIdx, endIdx]()
+        std::vector<std::jthread> workers {};
+        workers.reserve(workerCount - 1);
+
+        // 按 4 物体对齐切分，确保每个分片保持 AVX2 4 路对齐
+        const auto rawChunk { (objCount + workerCount - 1) / workerCount };
+        const auto alignedChunk { (rawChunk + 3) & ~std::size_t { 3 } };
+
+        for (std::size_t w { 1 }; w < workerCount; ++w)
         {
-            if (beginIdx < endIdx)
-                localSkipped[w] = FilterBroadcasterRangeAvx2(view, beginIdx, endIdx, localHits[w]);
-        });
+            const auto beginIdx { std::min(w * alignedChunk, objCount) };
+            const auto endIdx { std::min(beginIdx + alignedChunk, objCount) };
+            workers.emplace_back([&, w, beginIdx, endIdx]()
+            {
+                try
+                {
+                    if (beginIdx < endIdx)
+                        localSkipped[w] = FilterBroadcasterRangeAvx2(view, beginIdx, endIdx, localHits[w]);
+                }
+                catch (...)
+                {
+                    localErrs[w] = std::current_exception();
+                }
+            });
+        }
+
+        // 当前调用线程同时承担第 0 分片，零空闲浪费
+        const auto firstEnd { std::min(alignedChunk, objCount) };
+        localSkipped[0] = FilterBroadcasterRangeAvx2(view, 0, firstEnd, localHits[0]);
     }
 
-    // 当前调用线程同时承担第 0 分片，零空闲浪费
-    const auto firstEnd { std::min(alignedChunk, objCount) };
-    localSkipped[0] = FilterBroadcasterRangeAvx2(view, 0, firstEnd, localHits[0]);
-
-    for (auto& worker : workers)
-        worker.join();
+    for (const auto& ep : localErrs)
+    {
+        if (ep)
+            std::rethrow_exception(ep);
+    }
 
     std::size_t totalHits {};
     for (std::size_t w {}; w < workerCount; ++w)
@@ -453,7 +476,8 @@ struct TopKScratchBuffer
      */
     auto Prepare(std::size_t count) -> void
     {
-        distSqBuf.EnsureCapacity(count);
+        if (!distSqBuf.EnsureCapacity(count))
+            throw std::bad_alloc {};
         if (nextNode.size() < count)
             nextNode.resize(count);
         touchedSlots.clear();
@@ -470,21 +494,9 @@ struct TopKScratchBuffer
 
 /**
  * @brief 零额外堆分配地使用 AVX2 + 扁平侵入式分桶 + O(n) nth_element 将每桶最近的 Top-K 下标写入 outKept。
- * @tparam TComparator 距离比较策略（默认按 distSq 升序）。
- * @param bucketIds 每个物体的语义分桶 ID。
- * @param objX 物体 X 坐标数组。
- * @param objZ 物体 Z 坐标数组。
- * @param simX 目标 Sim X 坐标。
- * @param simZ 目标 Sim Z 坐标。
- * @param topK 每桶最多保留的最近家具数量。
- * @param scratch 可复用的扁平工作台。
- * @param outKept 输出保留下标数组（调用前自动清空）。
- * @param comparator 注入的距离排序策略。
- * @returns 被剪除的冗余同款家具总数。
+ * @note 非 inline 导出函数，确保所有 AVX2 指令严格隔离于 SpatialKernel.obj 中，不泄漏至 SSE2 入口模块。
  */
-template <typename TComparator = decltype([](const DistIndexEntry& a, const DistIndexEntry& b) noexcept { return a.distSq < b.distSq; })>
-    requires DistanceComparator<TComparator, DistIndexEntry>
-[[nodiscard]] inline auto SelectTopKIndicesByBucketInto(
+[[nodiscard]] auto SelectTopKIndicesByBucketInto(
     std::span<const std::uint64_t> bucketIds,
     std::span<const double> objX,
     std::span<const double> objZ,
@@ -492,18 +504,17 @@ template <typename TComparator = decltype([](const DistIndexEntry& a, const Dist
     double simZ,
     std::size_t topK,
     TopKScratchBuffer& scratch,
-    std::vector<std::uint32_t>& outKept,
-    TComparator comparator = {}
+    std::vector<std::uint32_t>& outKept
 ) -> std::uint32_t
 {
     outKept.clear();
     const auto count { bucketIds.size() };
-    if (count == 0 || topK == 0)
+    if (count == 0 || topK == 0 || count > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
         return 0;
 
     scratch.Prepare(count);
 
-    // Step 1: AVX2 向量化一次算出全部物体到 Sim 的 2D 平方距离
+    // Step 1: AVX2 向量化一次算出全部物体到 Sim 的 2D 平方距离（将非有限/NaN 规范化为 +Inf 保严格弱序）
     auto* distPtr { scratch.distSqBuf.Data() };
     const auto* xPtr { objX.data() };
     const auto* zPtr { objZ.data() };
@@ -525,6 +536,24 @@ template <typename TComparator = decltype([](const DistIndexEntry& a, const Dist
         const auto dz { zPtr[i] - simZ };
         distPtr[i] = dx * dx + dz * dz;
     }
+
+    // RAII 异常清理守卫：确保任何异常中途退出时均复原所有 touchedSlots，绝不污染工作台
+    struct ScratchResetGuard final
+    {
+        TopKScratchBuffer& buf;
+        ~ScratchResetGuard() noexcept
+        {
+            auto* h { buf.slotHead.data() };
+            auto* c { buf.slotCount.data() };
+            for (const auto p : buf.touchedSlots)
+            {
+                h[p] = -1;
+                c[p] = 0;
+            }
+            buf.touchedSlots.clear();
+        }
+    };
+    ScratchResetGuard resetGuard { scratch };
 
     // Step 2: 扁平开放寻址表 + 侵入式数组链表 O(N) 无堆分配聚合分桶
     const auto mask { scratch.slotHead.size() - 1 };
@@ -555,6 +584,11 @@ template <typename TComparator = decltype([](const DistIndexEntry& a, const Dist
     // Step 3: 仅遍历活跃桶并 O(buckets) 即时复原空槽
     outKept.reserve(count);
     std::uint32_t prunedCount {};
+    const auto infVal { std::numeric_limits<double>::infinity() };
+    constexpr auto distLess { [](const DistIndexEntry& a, const DistIndexEntry& b) noexcept {
+        return a.distSq < b.distSq;
+    } };
+
     for (const auto pos : scratch.touchedSlots)
     {
         auto cur { headPtr[pos] };
@@ -576,52 +610,42 @@ template <typename TComparator = decltype([](const DistIndexEntry& a, const Dist
             while (cur != -1)
             {
                 const auto uIdx { static_cast<std::size_t>(cur) };
-                scratch.bucketWork.push_back({ distPtr[uIdx], static_cast<std::uint32_t>(uIdx) });
+                const auto rawD { distPtr[uIdx] };
+                const auto safeD { std::isfinite(rawD) ? rawD : infVal };
+                scratch.bucketWork.push_back({ safeD, static_cast<std::uint32_t>(uIdx) });
                 cur = nextPtr[uIdx];
             }
             std::nth_element(
                 scratch.bucketWork.begin(),
                 scratch.bucketWork.begin() + static_cast<std::ptrdiff_t>(topK),
                 scratch.bucketWork.end(),
-                comparator
+                distLess
             );
             for (std::size_t k {}; k < topK; ++k)
                 outKept.push_back(scratch.bucketWork[k].index);
             prunedCount += static_cast<std::uint32_t>(n - topK);
         }
     }
-
+    scratch.touchedSlots.clear();
     return prunedCount;
 }
 
 /**
  * @brief 利用 AVX2 批量计算 2D 水平平方距离，并按 bucketId 用 O(n) nth_element 保留每桶最近的 Top-K 家具。
- * @tparam TComparator 距离比较策略（默认按 distSq 升序）。
- * @param bucketIds 每个物体的语义分桶 ID（同 ID 视为等价同款家具）。
- * @param objX 物体 X 坐标数组。
- * @param objZ 物体 Z 坐标数组。
- * @param simX 目标 Sim X 坐标。
- * @param simZ 目标 Sim Z 坐标。
- * @param topK 每桶最多保留的最近家具数量。
- * @param comparator 注入的距离排序策略。
- * @returns 保留下标与剪枝计数。
  */
-template <typename TComparator = decltype([](const DistIndexEntry& a, const DistIndexEntry& b) noexcept { return a.distSq < b.distSq; })>
-    requires DistanceComparator<TComparator, DistIndexEntry>
-[[nodiscard]] inline auto SelectTopKIndicesByBucket(
+[[nodiscard]] auto SelectTopKIndicesByBucket(
     std::span<const std::uint64_t> bucketIds,
     std::span<const double> objX,
     std::span<const double> objZ,
     double simX,
     double simZ,
-    std::size_t topK,
-    TComparator comparator = {}
+    std::size_t topK
 ) -> PruneTopKResult
 {
     thread_local TopKScratchBuffer localScratch {};
     PruneTopKResult result {};
     result.prunedCount = SelectTopKIndicesByBucketInto(
-        bucketIds, objX, objZ, simX, simZ, topK, localScratch, result.keptIndices, comparator
+        bucketIds, objX, objZ, simX, simZ, topK, localScratch, result.keptIndices
     );
     return result;
 }

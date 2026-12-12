@@ -1,12 +1,13 @@
 module;
 
-#include <immintrin.h>
-
 #include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 export module BBXY.SimTurbo.LotSpatialRegistry;
@@ -63,6 +64,10 @@ struct SpatialInternedAttrs
     PyObjectPtr attrCommodityFlags {};
     /** @brief "inventory_component" */
     PyObjectPtr attrInventoryComponent {};
+    /** @brief "ownership_component" */
+    PyObjectPtr attrOwnershipComponent {};
+    /** @brief "get_sim_owner_id" */
+    PyObjectPtr attrGetSimOwnerId {};
     /** @brief "in_use_by" */
     PyObjectPtr attrInUseBy {};
     /** @brief "definition" */
@@ -105,6 +110,8 @@ struct SpatialInternedAttrs
         attrs.attrChildren = PyUnicode_InternFromString("children");
         attrs.attrCommodityFlags = PyUnicode_InternFromString("commodity_flags");
         attrs.attrInventoryComponent = PyUnicode_InternFromString("inventory_component");
+        attrs.attrOwnershipComponent = PyUnicode_InternFromString("ownership_component");
+        attrs.attrGetSimOwnerId = PyUnicode_InternFromString("get_sim_owner_id");
         attrs.attrInUseBy = PyUnicode_InternFromString("in_use_by");
         attrs.attrDefinition = PyUnicode_InternFromString("definition");
         attrs.attrLevel = PyUnicode_InternFromString("level");
@@ -561,14 +568,63 @@ public:
     {
         if (obj == nullptr || obj == PyNone())
             return;
-        const auto ptrKey { reinterpret_cast<std::uintptr_t>(obj) };
+        RemoveByPtrKey(reinterpret_cast<std::uintptr_t>(obj));
+    }
+
+    /**
+     * @brief 按对象原始地址键回收槽位（供显式 Remove 与弱引用死亡回调共用）。
+     */
+    auto RemoveByPtrKey(std::uintptr_t ptrKey) noexcept -> void
+    {
         const auto slot { ptrToSlot.Erase(ptrKey) };
         if (slot == FlatPtrSlotMap::invalidSlot)
             return;
         flags[slot] = static_cast<std::uint8_t>(SpatialSlotFlags::None);
         pyPtrs[slot] = 0;
         objIds[slot] = 0;
-        freeSlots.push_back(slot);
+        auto* oldWref { std::exchange(weakrefRefs[slot], nullptr) };
+        if (oldWref != nullptr)
+        {
+            wrefToPtrKey.erase(oldWref);
+            PyDecRef(oldWref);
+        }
+        try
+        {
+            freeSlots.push_back(slot);
+        }
+        catch (...)
+        {
+            // 极端 OOM 下放弃回收该槽位索引，确保绝不触发 std::terminate
+        }
+        if (stats.activeSlots > 0)
+            --stats.activeSlots;
+    }
+
+    /**
+     * @brief 由弱引用死亡回调触发：在对象内存释放前立即驱逐对应 SoA 槽位，彻底杜绝 Pointer-Reuse ABA。
+     */
+    auto OnWeakrefExpired(PyObjectPtr wref) noexcept -> void
+    {
+        const auto it { wrefToPtrKey.find(wref) };
+        if (it == wrefToPtrKey.end())
+            return;
+        const auto ptrKey { it->second };
+        wrefToPtrKey.erase(it);
+        const auto slot { ptrToSlot.Erase(ptrKey) };
+        if (slot == FlatPtrSlotMap::invalidSlot)
+            return;
+        flags[slot] = static_cast<std::uint8_t>(SpatialSlotFlags::None);
+        pyPtrs[slot] = 0;
+        objIds[slot] = 0;
+        auto* oldWref { std::exchange(weakrefRefs[slot], nullptr) };
+        PyDecRef(oldWref);
+        try
+        {
+            freeSlots.push_back(slot);
+        }
+        catch (...)
+        {
+        }
         if (stats.activeSlots > 0)
             --stats.activeSlots;
     }
@@ -579,6 +635,9 @@ public:
     auto Clear() noexcept -> void
     {
         ptrToSlot.Clear();
+        wrefToPtrKey.clear();
+        auto oldWrefs { std::move(weakrefRefs) };
+        weakrefRefs.clear();
         pyPtrs.clear();
         objIds.clear();
         bucketHashes.clear();
@@ -587,6 +646,8 @@ public:
         flags.clear();
         freeSlots.clear();
         stats.activeSlots = 0;
+        for (auto* wref : oldWrefs)
+            PyDecRef(wref);
     }
 
     /**
@@ -619,20 +680,72 @@ public:
         if (rawLen == 0 || topK == 0)
         {
             auto emptyOut { PyRef::Adopt(PyList_New(0)) };
+            auto zeroRef { PyRef::Adopt(PyLong_FromLongLong(0)) };
             auto tup { PyRef::Adopt(PyTuple_New(2)) };
-            if (!emptyOut || !tup)
+            if (!emptyOut || !zeroRef || !tup)
                 return nullptr;
             PyTuple_SetItem(tup.Get(), 0, emptyOut.Release());
-            PyTuple_SetItem(tup.Get(), 1, PyLong_FromLongLong(0));
+            PyTuple_SetItem(tup.Get(), 1, zeroRef.Release());
             return tup.Release();
         }
 
-        // 1. 提取当前 Sim 坐标与认领偏好 ID 集合（每请求仅 1 次，空集零迭代零分配）
+        // 重入保护：非重入路径零分配复用成员工作台，发生重入时自动切至独立栈局部工作台
+        struct ReentrancyGuard final
+        {
+            bool& flag;
+            bool acquired {};
+            explicit ReentrancyGuard(bool& f) noexcept : flag { f }
+            {
+                if (!flag)
+                {
+                    flag = true;
+                    acquired = true;
+                }
+            }
+            ~ReentrancyGuard() noexcept
+            {
+                if (acquired)
+                    flag = false;
+            }
+        };
+        ReentrancyGuard reGuard { inPruneCall };
+
+        std::unordered_set<std::uint64_t> localPrefIds {};
+        std::vector<std::uint32_t> localKeptIndices {};
+        std::vector<std::uint32_t> localPrunableCand {};
+        std::vector<std::uint64_t> localPrunableHashes {};
+        std::vector<double> localPrunableX {};
+        std::vector<double> localPrunableZ {};
+        TopKScratchBuffer localTopkScratch {};
+        std::vector<std::uint32_t> localTopkKept {};
+
+        auto& prefIds { reGuard.acquired ? tempPreferredIds : localPrefIds };
+        auto& kept { reGuard.acquired ? keptIndices : localKeptIndices };
+        auto& pCand { reGuard.acquired ? prunableCandIndices : localPrunableCand };
+        auto& pHash { reGuard.acquired ? prunableBucketHashes : localPrunableHashes };
+        auto& pX { reGuard.acquired ? prunableX : localPrunableX };
+        auto& pZ { reGuard.acquired ? prunableZ : localPrunableZ };
+        auto& scratch { reGuard.acquired ? topkScratch : localTopkScratch };
+        auto& localKept { reGuard.acquired ? topkLocalKept : localTopkKept };
+
+        // 0. 先快照 candidatesList 强引用，彻底防止回调期间列表收缩或对象销毁导致 UAF / 空指针解引用
+        const auto count { static_cast<std::size_t>(rawLen) };
+        std::vector<PyRef> snapCands {};
+        snapCands.reserve(count);
+        for (std::size_t i {}; i < count; ++i)
+        {
+            auto* obj { PyList_GetItem(candidatesList, static_cast<PySsize>(i)) };
+            if (obj == nullptr)
+                return nullptr;
+            snapCands.push_back(PyRef::Borrow(obj));
+        }
+
+        // 1. 提取当前 Sim 坐标与认领偏好 ID 集合（无符号 64 位安全提取，兼容 >= 2^63 的对象 ID）
         double simX {};
         double simZ {};
         ExtractObjectXZ(simObj, simX, simZ);
 
-        tempPreferredIds.clear();
+        prefIds.clear();
         if (preferredIdsObj != nullptr && preferredIdsObj != PyNone())
         {
             const auto prefLen { PyObject_Length(preferredIdsObj) };
@@ -643,104 +756,126 @@ public:
                 {
                     while (auto itemRef { PyRef::Adopt(PyIter_Next(iterRef.Get())) })
                     {
-                        const auto idVal { PyLong_AsLongLong(itemRef.Get()) };
-                        if (PyErr_Occurred() == nullptr)
-                            tempPreferredIds.insert(static_cast<std::uint64_t>(idVal));
-                        else
-                            PyErr_Clear();
+                        std::uint64_t idVal {};
+                        if (TryExtractUint64(itemRef.Get(), idVal))
+                            prefIds.insert(idVal);
                     }
                 }
             }
             PyErr_Clear();
         }
-        const auto hasPreferred { !tempPreferredIds.empty() };
+        const auto hasPreferred { !prefIds.empty() };
 
-        // 2. 扫描 candidatesList：99% 静止家具直接 O(1) 命中常驻 SoA，0 次 PyObject_GetAttr！
-        keptIndices.clear();
-        prunableCandIndices.clear();
-        prunableBucketHashes.clear();
-        prunableX.clear();
-        prunableZ.clear();
+        // 2. 扫描快照候选对象：99% 静止家具直接 O(1) 命中常驻 SoA，0 次 PyObject_GetAttr！
+        kept.clear();
+        pCand.clear();
+        pHash.clear();
+        pX.clear();
+        pZ.clear();
 
-        const auto count { static_cast<std::size_t>(rawLen) };
-        keptIndices.reserve(count / 2 + 16);
-        prunableCandIndices.reserve(count);
-        prunableBucketHashes.reserve(count);
-        prunableX.reserve(count);
-        prunableZ.reserve(count);
+        kept.reserve(count / 2 + 16);
+        pCand.reserve(count);
+        pHash.reserve(count);
+        pX.reserve(count);
+        pZ.reserve(count);
 
         for (std::size_t i {}; i < count; ++i)
         {
-            auto* obj { PyList_GetItem(candidatesList, static_cast<PySsize>(i)) };
-            const auto slot { LookupOrRefreshSlot(obj) };
-            const auto fl { flags[slot] };
+            auto* obj { snapCands[i].Get() };
+            std::uint8_t fl {};
+            std::uint64_t oid {};
+            std::uint64_t bHash {};
+            double ox {};
+            double oz {};
+            LookupOrRefreshMetadata(obj, fl, oid, bHash, ox, oz);
 
             if (HasSlotFlag(fl, SpatialSlotFlags::Exempt))
             {
-                keptIndices.push_back(static_cast<std::uint32_t>(i));
+                kept.push_back(static_cast<std::uint32_t>(i));
                 continue;
             }
-            if (hasPreferred && tempPreferredIds.contains(objIds[slot]))
+            if (hasPreferred && prefIds.contains(oid))
             {
-                keptIndices.push_back(static_cast<std::uint32_t>(i));
+                kept.push_back(static_cast<std::uint32_t>(i));
                 continue;
             }
             if (HasSlotFlag(fl, SpatialSlotFlags::InUse) && CheckInUseBySimNative(obj, simObj))
             {
-                keptIndices.push_back(static_cast<std::uint32_t>(i));
+                kept.push_back(static_cast<std::uint32_t>(i));
                 continue;
             }
 
-            prunableCandIndices.push_back(static_cast<std::uint32_t>(i));
-            prunableBucketHashes.push_back(bucketHashes[slot]);
-            prunableX.push_back(posX[slot]);
-            prunableZ.push_back(posZ[slot]);
+            pCand.push_back(static_cast<std::uint32_t>(i));
+            pHash.push_back(bHash);
+            pX.push_back(ox);
+            pZ.push_back(oz);
         }
 
         // 3. 释放 GIL 并用零分配 AVX2 + 扁平侵入式分桶 + O(n) nth_element 选出每桶最近的 Top-K
         std::uint32_t prunedCount {};
-        const auto prunableN { prunableCandIndices.size() };
+        const auto prunableN { pCand.size() };
         if (prunableN > 0)
         {
             {
                 GilReleaseGuard gilFree {};
                 prunedCount = SelectTopKIndicesByBucketInto(
-                    std::span<const std::uint64_t> { prunableBucketHashes },
-                    std::span<const double> { prunableX },
-                    std::span<const double> { prunableZ },
+                    std::span<const std::uint64_t> { pHash },
+                    std::span<const double> { pX },
+                    std::span<const double> { pZ },
                     simX,
                     simZ,
                     topK,
-                    topkScratch,
-                    topkLocalKept
+                    scratch,
+                    localKept
                 );
             }
-            for (const auto localIdx : topkLocalKept)
-                keptIndices.push_back(prunableCandIndices[localIdx]);
+            for (const auto localIdx : localKept)
+                kept.push_back(pCand[localIdx]);
         }
 
-        // 4. 直接按保留下标组装最终 Python list[GameObject]（纯借用 + PyIncRef，零额外包装）
-        const auto outLen { static_cast<PySsize>(keptIndices.size()) };
+        // 4. 直接从强引用快照组装最终 Python list[GameObject]
+        const auto outLen { static_cast<PySsize>(kept.size()) };
         auto outList { PyRef::Adopt(PyList_New(outLen)) };
-        if (!outList)
+        auto prunedObj { PyRef::Adopt(PyLong_FromLongLong(static_cast<long long>(prunedCount))) };
+        auto outTuple { PyRef::Adopt(PyTuple_New(2)) };
+        if (!outList || !prunedObj || !outTuple)
             return nullptr;
 
         for (PySsize k {}; k < outLen; ++k)
         {
-            auto* item { PyList_GetItem(candidatesList, static_cast<PySsize>(keptIndices[static_cast<std::size_t>(k)])) };
+            auto* item { snapCands[kept[static_cast<std::size_t>(k)]].Get() };
             PyIncRef(item);
             PyList_SetItem(outList.Get(), k, item);
         }
 
-        auto outTuple { PyRef::Adopt(PyTuple_New(2)) };
-        if (!outTuple)
-            return nullptr;
         PyTuple_SetItem(outTuple.Get(), 0, outList.Release());
-        PyTuple_SetItem(outTuple.Get(), 1, PyLong_FromLongLong(static_cast<long long>(prunedCount)));
+        PyTuple_SetItem(outTuple.Get(), 1, prunedObj.Release());
         return outTuple.Release();
     }
 
 private:
+    /** @brief C 弱引用死亡回调入口：对象 GC 前自动驱逐 SoA 槽位。 */
+    static auto OnWeakrefDeadPy(PyObjectPtr, PyObjectPtr wref) noexcept -> PyObjectPtr
+    {
+        Instance().OnWeakrefExpired(wref);
+        return ReturnPyNone();
+    }
+
+    /** @brief 获取进程全局共享的弱引用死亡回调可调用对象。 */
+    [[nodiscard]] static auto GetWeakrefDeathCallback() noexcept -> PyObjectPtr
+    {
+        static PyMethodDef cbDef {
+            "_simturbo_soa_on_dead",
+            &OnWeakrefDeadPy,
+            0x0008, // METH_O
+            "Evict dead GameObject slot from LotSpatialRegistry on GC."
+        };
+        static PyObjectPtr cbObj { nullptr };
+        if (cbObj == nullptr)
+            cbObj = PyCFunction_NewEx(&cbDef, nullptr, nullptr);
+        return cbObj;
+    }
+
     /**
      * @brief 分配或复用一个 SoA 槽位索引。
      * @returns 槽位下标。
@@ -755,6 +890,7 @@ private:
         }
         const auto slot { static_cast<std::uint32_t>(flags.size()) };
         pyPtrs.push_back(0);
+        weakrefRefs.push_back(nullptr);
         objIds.push_back(0);
         bucketHashes.push_back(0);
         posX.push_back(0.0);
@@ -764,11 +900,16 @@ private:
     }
 
     /**
-     * @brief O(1) 查询对象的 SoA 槽位；仅在首次遇到或被标脏时通过 C-API 提取属性刷新。
-     * @param obj 目标 Python 对象指针。
-     * @returns 已就绪且干净的槽位下标。
+     * @brief O(1) 获取对象 SoA 元数据；挂接弱引用死亡回调防 ABA，不支持弱引用对象走无缓存实时提取。
      */
-    [[nodiscard]] auto LookupOrRefreshSlot(PyObjectPtr obj) -> std::uint32_t
+    auto LookupOrRefreshMetadata(
+        PyObjectPtr obj,
+        std::uint8_t& outFlags,
+        std::uint64_t& outObjId,
+        std::uint64_t& outBucketHash,
+        double& outX,
+        double& outZ
+    ) -> void
     {
         const auto ptrKey { reinterpret_cast<std::uintptr_t>(obj) };
         const auto existing { ptrToSlot.Find(ptrKey) };
@@ -777,54 +918,95 @@ private:
             if (!HasSlotFlag(flags[existing], SpatialSlotFlags::Dirty))
             {
                 ++stats.cacheHits;
-                return existing;
+                outFlags = flags[existing];
+                outObjId = objIds[existing];
+                outBucketHash = bucketHashes[existing];
+                outX = posX[existing];
+                outZ = posZ[existing];
+                return;
             }
-            RefreshSlotFromPyObject(existing, obj);
+            ExtractMetadataFromPyObject(obj, outFlags, outObjId, outBucketHash, outX, outZ);
+            // Python 回调期间若发生 Clear()/Remove()，重新核验槽位有效性防越界写入
+            if (existing < flags.size() && pyPtrs[existing] == ptrKey)
+            {
+                flags[existing] = outFlags;
+                objIds[existing] = outObjId;
+                bucketHashes[existing] = outBucketHash;
+                posX[existing] = outX;
+                posZ[existing] = outZ;
+            }
             ++stats.cacheRefreshes;
-            return existing;
+            return;
         }
+
+        ExtractMetadataFromPyObject(obj, outFlags, outObjId, outBucketHash, outX, outZ);
+        ++stats.cacheRefreshes;
+
+        // 仅对支持弱引用的对象写入常驻 SoA（挂接死亡回调杜绝地址复用 ABA）
+        auto* deathCb { GetWeakrefDeathCallback() };
+        if (deathCb == nullptr)
+            return;
+        auto wref { PyRef::Adopt(PyWeakref_NewRef(obj, deathCb)) };
+        if (!wref)
+        {
+            PyErr_Clear();
+            return;
+        }
+        // 回调期间可能重入插入，再次检查避免重复建槽
+        if (ptrToSlot.Find(ptrKey) != FlatPtrSlotMap::invalidSlot)
+            return;
 
         const auto slot { AllocateSlot() };
         ptrToSlot.Insert(ptrKey, slot);
         pyPtrs[slot] = ptrKey;
+        objIds[slot] = outObjId;
+        bucketHashes[slot] = outBucketHash;
+        posX[slot] = outX;
+        posZ[slot] = outZ;
+        flags[slot] = outFlags;
+        auto* rawWref { wref.Release() };
+        weakrefRefs[slot] = rawWref;
+        wrefToPtrKey.emplace(rawWref, ptrKey);
         ++stats.activeSlots;
-        RefreshSlotFromPyObject(slot, obj);
-        ++stats.cacheRefreshes;
-        return slot;
     }
 
     /**
-     * @brief 使用 C-API 从 Python GameObject 拉取元数据填充指定 SoA 槽位。
-     * @param slot 目标槽位下标。
-     * @param obj 源 Python 对象指针。
+     * @brief 使用 C-API 从 Python GameObject 实时提取元数据（不直接触碰成员 vector，完全免疫重入/Clear）。
      */
-    auto RefreshSlotFromPyObject(std::uint32_t slot, PyObjectPtr obj) noexcept -> void
+    auto ExtractMetadataFromPyObject(
+        PyObjectPtr obj,
+        std::uint8_t& outFlags,
+        std::uint64_t& outObjId,
+        std::uint64_t& outBucketHash,
+        double& outX,
+        double& outZ
+    ) noexcept -> void
     {
         const auto& attrs { GetSpatialAttrs() };
         auto slotFlags { static_cast<std::uint8_t>(SpatialSlotFlags::Alive) };
+        outObjId = 0;
+        outBucketHash = 0;
+        outX = 0.0;
+        outZ = 0.0;
 
-        // 提取对象 ID（供认领偏好 O(1) 比对）
-        std::uint64_t oid {};
+        // 提取对象 ID（无符号 64 位安全提取，兼容 >= 2^63 的 ID）
         auto idRef { PyRef::Adopt(PyObject_GetAttr(obj, attrs.attrId)) };
         if (idRef && idRef.Get() != PyNone())
         {
-            const auto v { PyLong_AsLongLong(idRef.Get()) };
-            if (PyErr_Occurred() == nullptr)
-                oid = static_cast<std::uint64_t>(v);
-            else
-                PyErr_Clear();
+            std::uint64_t oid {};
+            if (TryExtractUint64(idRef.Get(), oid))
+                outObjId = oid;
         }
         else
         {
             PyErr_Clear();
         }
-        objIds[slot] = oid;
 
-        // 1. 小人、背包物品、烹饪/手工制品、带交互子物体、非空容器 -> 直接标记 Exempt
+        // 1. 小人、背包物品、烹饪/手工制品、带交互子物体、非空容器、归属权专属家具 -> 标记 Exempt
         auto isSimRef { PyRef::Adopt(PyObject_GetAttr(obj, attrs.attrIsSim)) };
         if (isSimRef && PyObject_IsTrue(isSimRef.Get()) == 1)
         {
-            flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+            outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
             return;
         }
         PyErr_Clear();
@@ -835,7 +1017,7 @@ private:
             auto resRef { PyRef::Adopt(PyObject_Call(invFnRef.Get(), attrs.emptyTuple, nullptr)) };
             if (resRef && PyObject_IsTrue(resRef.Get()) == 1)
             {
-                flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+                outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
                 return;
             }
         }
@@ -844,14 +1026,14 @@ private:
         auto craftRef { PyRef::Adopt(PyObject_GetAttr(obj, attrs.attrCraftingComponent)) };
         if (craftRef && craftRef.Get() != PyNone())
         {
-            flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+            outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
             return;
         }
         PyErr_Clear();
 
         if (HasInteractiveChildNative(obj))
         {
-            flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+            outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
             return;
         }
 
@@ -862,36 +1044,49 @@ private:
             if (invLen > 0 || invLen < 0)
             {
                 PyErr_Clear();
-                flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+                outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
                 return;
             }
         }
         PyErr_Clear();
 
-        // 2. 获取 definition.id；无定义 ID 的虚拟对象直接豁免
+        // 归属权专属家具（如指定了归属 Sim 的私人床铺/电脑）一律豁免剪枝
+        auto ownCompRef { PyRef::Adopt(PyObject_GetAttr(obj, attrs.attrOwnershipComponent)) };
+        if (ownCompRef && ownCompRef.Get() != PyNone())
+        {
+            auto getOwnFn { PyRef::Adopt(PyObject_GetAttr(ownCompRef.Get(), attrs.attrGetSimOwnerId)) };
+            if (getOwnFn && PyCallable_Check(getOwnFn.Get()) != 0)
+            {
+                auto ownIdRef { PyRef::Adopt(PyObject_Call(getOwnFn.Get(), attrs.emptyTuple, nullptr)) };
+                if (ownIdRef && ownIdRef.Get() != PyNone())
+                {
+                    std::uint64_t ownId {};
+                    if (TryExtractUint64(ownIdRef.Get(), ownId) && ownId != 0)
+                    {
+                        outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+                        return;
+                    }
+                }
+            }
+        }
+        PyErr_Clear();
+
+        // 2. 获取 definition.id（无符号 64 位安全提取，兼容高位 CC/Mod FNV-64 ID）
         std::uint64_t defId {};
         auto defRef { PyRef::Adopt(PyObject_GetAttr(obj, attrs.attrDefinition)) };
         if (!defRef || defRef.Get() == PyNone())
         {
             PyErr_Clear();
-            flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+            outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
             return;
         }
         auto defIdRef { PyRef::Adopt(PyObject_GetAttr(defRef.Get(), attrs.attrId)) };
-        if (!defIdRef || defIdRef.Get() == PyNone())
+        if (!defIdRef || defIdRef.Get() == PyNone() || !TryExtractUint64(defIdRef.Get(), defId))
         {
             PyErr_Clear();
-            flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
+            outFlags = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
             return;
         }
-        const auto defIdSigned { PyLong_AsLongLong(defIdRef.Get()) };
-        if (PyErr_Occurred() != nullptr)
-        {
-            PyErr_Clear();
-            flags[slot] = slotFlags | static_cast<std::uint8_t>(SpatialSlotFlags::Exempt);
-            return;
-        }
-        defId = static_cast<std::uint64_t>(defIdSigned);
 
         // 3. 读取 level, is_outside, in_use, state_sig, (x, z) 并预计算 64 位语义分桶哈希
         std::int32_t level {};
@@ -934,20 +1129,19 @@ private:
             slotFlags |= static_cast<std::uint8_t>(SpatialSlotFlags::InUse);
 
         const auto stateSig { ComputeStateSignatureNative(obj) };
-        double ox {};
-        double oz {};
-        ExtractObjectXZ(obj, ox, oz);
-
-        posX[slot] = ox;
-        posZ[slot] = oz;
-        bucketHashes[slot] = ComputeBucketHash64(defId, level, isOutside, inUse, stateSig);
-        flags[slot] = slotFlags;
+        ExtractObjectXZ(obj, outX, outZ);
+        outBucketHash = ComputeBucketHash64(defId, level, isOutside, inUse, stateSig);
+        outFlags = slotFlags;
     }
 
     /** @brief PyObject* 地址到 SoA 槽位索引的扁平开放寻址 O(1) 映射表。 */
     FlatPtrSlotMap ptrToSlot {};
+    /** @brief 弱引用对象到对应 PyObject* 键的反向表（用于 GC 死亡回调即时驱逐）。 */
+    std::unordered_map<PyObjectPtr, std::uintptr_t> wrefToPtrKey {};
     /** @brief SoA 槽位对应对象地址校验数组。 */
     std::vector<std::uintptr_t> pyPtrs {};
+    /** @brief SoA 槽位绑定的弱引用数组（仅持有弱引用，不阻止 GC）。 */
+    std::vector<PyObjectPtr> weakrefRefs {};
     /** @brief SoA 槽位对象 ID 数组。 */
     std::vector<std::uint64_t> objIds {};
     /** @brief SoA 预计算 64 位语义分桶哈希数组。 */
@@ -960,6 +1154,8 @@ private:
     std::vector<std::uint8_t> flags {};
     /** @brief 回收再利用的空闲槽位栈。 */
     std::vector<std::uint32_t> freeSlots {};
+    /** @brief 重入防护标志。 */
+    bool inPruneCall {};
 
     /** @brief 复用的工作缓冲，实现单次剪枝零堆分配。 */
     std::unordered_set<std::uint64_t> tempPreferredIds {};

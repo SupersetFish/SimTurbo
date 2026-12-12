@@ -5,6 +5,7 @@ SimTurbo L1.5 + L2 - 运行时配置、统计桥接与异常熔断器
 import collections
 import configparser
 import os
+import sys
 
 CFG_FILENAME = "SimTurbo_L1.cfg"
 MAX_MODULE_ERRORS = 3
@@ -109,7 +110,7 @@ class L1Config(object):
         cp["SimTurboL1"] = sec_data
         try:
             with open(self.cfg_path, "w", encoding="utf-8") as f:
-                f.write("# SimTurbo v1.0.0 (C++23 + AVX2 Native) Configuration\n")
+                f.write("# SimTurbo v1.0.1 (C++23 + AVX2 Native) Configuration\n")
                 f.write("# Runtime console commands: simturbo.status | simturbo.diag | simturbo.l1 on|off\n\n")
                 cp.write(f)
             return True
@@ -127,11 +128,12 @@ class L1Config(object):
         if not delta:
             return
         self.stats[key] += delta
-        try:
-            from simturbo_profiler.metrics import STORE
-            STORE.current.record_l1_counter(key, delta)
-        except Exception:
-            pass
+        prof_mod = sys.modules.get("simturbo_profiler.metrics")
+        if prof_mod is not None:
+            try:
+                prof_mod.STORE.current.record_l1_counter(key, delta)
+            except Exception:
+                pass
 
     def record_error(self, module_name):
         self.errors[module_name] += 1
@@ -141,9 +143,11 @@ class L1Config(object):
         return False
 
     def notify_profiler_phase(self, phase_name):
+        prof_mod = sys.modules.get("simturbo_profiler.metrics")
+        if prof_mod is None:
+            return False
         try:
-            from simturbo_profiler.metrics import STORE
-            STORE.switch_phase(phase_name)
+            prof_mod.STORE.switch_phase(phase_name)
             return True
         except Exception:
             return False

@@ -8,6 +8,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <span>
 #include <vector>
 
@@ -144,18 +145,15 @@ struct PostureInternedAttrs
 }
 
 /**
- * @brief 计算 4 路 AVX2 双精度向量的水平最小值（纯寄存器规约，无内存落盘）。
+ * @brief 计算 4 路 AVX2 双精度向量的水平最小值（对单通道 NaN 免疫）。
  * @param vec 4 路双精度向量。
- * @returns 4 条通道中的最小值。
+ * @returns 4 条通道中的有限最小值（全为 NaN 时返回 NaN）。
  */
 [[nodiscard]] inline auto HorizontalMinPd(__m256d vec) noexcept -> double
 {
-    const auto hi { _mm256_extractf128_pd(vec, 1) };
-    const auto lo { _mm256_castpd256_pd128(vec) };
-    const auto min2 { _mm_min_pd(lo, hi) };
-    const auto swapped { _mm_unpackhi_pd(min2, min2) };
-    const auto min1 { _mm_min_sd(min2, swapped) };
-    return _mm_cvtsd_f64(min1);
+    alignas(32) double lanes[4] {};
+    _mm256_store_pd(lanes, vec);
+    return std::fmin(std::fmin(lanes[0], lanes[1]), std::fmin(lanes[2], lanes[3]));
 }
 
 /**
@@ -186,12 +184,13 @@ struct PostureInternedAttrs
 
 /**
  * @brief 使用 AVX2 4 路 SIMD 计算两组三维点集之间的最小严格可采纳距离（调用方应先释放 GIL）。
+ * @note 刻意保持非 inline，确保全部 AVX2 指令隔离在本模块目标文件中，不会泄漏至纯 SSE2 的入口编译单元。
  * @param src 源点集 SoA 视图。
  * @param dst 目标点集 SoA 视图。
  * @param floorPenalty 单层高度下界（默认 3.0m）。
  * @returns 两点集间最小距离下界；任一集合为空时返回 0.0。
  */
-[[nodiscard]] inline auto MinEuclideanPointSetDistance(
+[[nodiscard]] auto MinEuclideanPointSetDistance(
     const PointSoAView& src,
     const PointSoAView& dst,
     double floorPenalty = 3.0
@@ -240,7 +239,8 @@ struct PostureInternedAttrs
             const auto vDl { _mm256_andnot_pd(signMask, _mm256_sub_pd(_mm256_loadu_pd(ilPtr + j), vSl)) };
             const auto vDist2d { _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(vDx, vDx), _mm256_mul_pd(vDz, vDz))) };
             const auto vTot { _mm256_add_pd(vDist2d, _mm256_mul_pd(vDl, vFloorPen)) };
-            vBest = _mm256_min_pd(vBest, vTot);
+            // VMINPD 在任一操作数为 NaN 时返回第二操作数：将 vBest 放第二操作数防止单点 NaN 毒化整条 lane
+            vBest = _mm256_min_pd(vTot, vBest);
         }
 
         const auto vecMin { HorizontalMinPd(vBest) };
@@ -429,34 +429,83 @@ public:
         const RightBatchParams& params
     ) -> PySsize
     {
+        if (params.viaMode < 0 || params.viaMode > 2)
+        {
+            PyErr_SetString(PyExc_ValueError, "viaMode must be 0, 1, or 2.");
+            return -1;
+        }
+        if (outDict == nullptr || PyType_IsSubtype(outDict->obType, &PyDict_Type) == 0)
+        {
+            PyErr_SetString(PyExc_TypeError, "outDict must be a dict or dict subclass.");
+            return -1;
+        }
+
         const auto rawLen { PyList_Size(nodesList) };
         if (rawLen < 0)
             return -1;
         if (rawLen == 0)
             return 0;
 
+        // 重入保护：若 Python 回调重入本方法，自动切换到栈局部工作区，绝不破坏外层缓冲
+        struct ActiveGuard final
+        {
+            bool& flag;
+            bool acquired {};
+            explicit ActiveGuard(bool& f) noexcept : flag { f }
+            {
+                if (!flag)
+                {
+                    flag = true;
+                    acquired = true;
+                }
+            }
+            ~ActiveGuard() noexcept
+            {
+                if (acquired)
+                    flag = false;
+            }
+            ActiveGuard(const ActiveGuard&) = delete;
+            auto operator=(const ActiveGuard&) -> ActiveGuard& = delete;
+        };
+
+        ActiveGuard activeGuard { inUse };
+        BatchWorkspace localWs {};
+        auto& ws { activeGuard.acquired ? primaryWs : localWs };
+
         const auto& attrs { GetPostureAttrs() };
         const auto count { static_cast<std::size_t>(rawLen) };
 
-        records.clear();
-        records.reserve(count);
-        rawX.clear();
-        rawZ.clear();
-        rawLvl.clear();
-        rawX.reserve(count * 2);
-        rawZ.reserve(count * 2);
-        rawLvl.reserve(count * 2);
+        // 先对 nodesList 做拥有引用的快照，彻底免疫回调期间修改列表导致的 UAF / 越界
+        std::vector<PyRef> snapNodes {};
+        snapNodes.reserve(count);
+        for (PySsize i {}; i < rawLen; ++i)
+        {
+            auto* item { PyList_GetItem(nodesList, i) };
+            if (item != nullptr)
+                snapNodes.push_back(PyRef::Borrow(item));
+        }
+        if (snapNodes.empty())
+            return 0;
 
-        const auto hasMobileType { mobileNodeType != nullptr && mobileNodeType != PyNone() };
+        ws.records.clear();
+        ws.records.reserve(snapNodes.size());
+        ws.rawX.clear();
+        ws.rawZ.clear();
+        ws.rawLvl.clear();
+        ws.rawX.reserve(snapNodes.size() * 2);
+        ws.rawZ.reserve(snapNodes.size() * 2);
+        ws.rawLvl.reserve(snapNodes.size() * 2);
+
+        const auto hasMobileType { IsPyTypeObject(mobileNodeType) };
         const auto hasDestSet { destTargetsSet != nullptr && destTargetsSet != PyNone() };
         const auto needMobileFlag { params.viaMode != 0 && params.isPutInInventory };
 
         PySsize writtenCount {};
 
         // 阶段 1 (持有 GIL)：一次性提取全部节点位置至连续 SoA，同时直接短路 body.target is interaction.sim
-        for (std::size_t idx {}; idx < count; ++idx)
+        for (const auto& rawNodeRef : snapNodes)
         {
-            auto* rawNode { PyList_GetItem(nodesList, static_cast<PySsize>(idx)) };
+            auto* rawNode { rawNodeRef.Get() };
             if (rawNode == nullptr)
                 continue;
 
@@ -465,7 +514,7 @@ public:
             auto* graphNode { rawNode };
             auto* effNode { rawNode };
 
-            if (hasMobileType && reinterpret_cast<PyObjectPtr>(rawNode->obType) == mobileNodeType)
+            if (hasMobileType && PyType_IsSubtype(rawNode->obType, reinterpret_cast<PyTypePtr>(mobileNodeType)) != 0)
             {
                 graphNodeRef = PyRef::Adopt(PyObject_GetAttr(rawNode, attrs.attrGraphNode));
                 effNodeRef = PyRef::Adopt(PyObject_GetAttr(rawNode, attrs.attrPrev));
@@ -530,7 +579,7 @@ public:
                 PyErr_Clear();
             }
 
-            const auto bodyStart { static_cast<std::uint32_t>(rawX.size()) };
+            const auto bodyStart { static_cast<std::uint32_t>(ws.rawX.size()) };
             std::uint32_t bodyCount {};
             auto skipToFallback { false };
 
@@ -549,7 +598,7 @@ public:
                     }
                 }
                 if (!skipToFallback)
-                    bodyCount = AppendTargetLocations(bodyTargetRef.Get(), graphNode);
+                    bodyCount = AppendTargetLocations(ws, bodyTargetRef.Get(), graphNode);
             }
             else
             {
@@ -559,12 +608,12 @@ public:
             if (skipToFallback)
                 continue;
 
-            const auto surfaceStart { static_cast<std::uint32_t>(rawX.size()) };
+            const auto surfaceStart { static_cast<std::uint32_t>(ws.rawX.size()) };
             std::uint32_t surfaceCount {};
 
             auto surfTargetRef { PyRef::Adopt(PyObject_GetAttr(effNode, attrs.attrSurfaceTarget)) };
             if (surfTargetRef && surfTargetRef.Get() != PyNone())
-                surfaceCount = AppendTargetLocations(surfTargetRef.Get(), graphNode);
+                surfaceCount = AppendTargetLocations(ws, surfTargetRef.Get(), graphNode);
             else
                 PyErr_Clear();
 
@@ -573,29 +622,33 @@ public:
                 continue;
 
             const auto nodeFlags { static_cast<std::uint8_t>((addStep ? 0x01U : 0x00U) | (isMobile ? 0x02U : 0x00U)) };
-            records.push_back({ rawNode, bodyStart, bodyCount, surfaceStart, surfaceCount, nodeFlags });
+            ws.records.push_back({ rawNode, bodyStart, bodyCount, surfaceStart, surfaceCount, nodeFlags });
         }
 
-        const auto recCount { records.size() };
-        const auto pointCount { rawX.size() };
+        const auto recCount { ws.records.size() };
+        const auto pointCount { ws.rawX.size() };
         if (recCount == 0 || pointCount == 0)
             return writtenCount;
 
         // 阶段 2 (释放 GIL)：使用 32 字节对齐 AVX2 一次算出全部候选点距离并规约至每节点最小值
-        nodeResults.resize(recCount);
-        pointDistBuf.EnsureCapacity(pointCount);
+        ws.nodeResults.resize(recCount);
+        if (!ws.pointDistBuf.EnsureCapacity(pointCount))
+        {
+            static_cast<void>(PyErr_NoMemory());
+            return -1;
+        }
 
         {
             GilReleaseGuard gilFree {};
-            ComputeAllPointDistancesAvx2(params, pointCount);
-            ReduceNodesFromPointDistances(params);
+            ComputeAllPointDistancesAvx2(ws, params, pointCount);
+            ReduceNodesFromPointDistances(ws, params);
         }
 
-        // 阶段 3 (重新持有 GIL)：直接写入 outDict（零中间字典拷贝）
+        // 阶段 3 (重新持有 GIL)：直接写入 outDict（零中间字典拷贝；snapNodes 保活所有 rawNode）
         for (std::size_t k {}; k < recCount; ++k)
         {
-            auto valRef { PyRef::Adopt(PyFloat_FromDouble(nodeResults[k])) };
-            if (valRef && PyDict_SetItem(outDict, records[k].rawNode, valRef.Get()) == 0)
+            auto valRef { PyRef::Adopt(PyFloat_FromDouble(ws.nodeResults[k])) };
+            if (valRef && PyDict_SetItem(outDict, ws.records[k].rawNode, valRef.Get()) == 0)
                 ++writtenCount;
             else
                 PyErr_Clear();
@@ -605,13 +658,25 @@ public:
     }
 
 private:
+    /** @brief 单次批量计算的完整工作区（主路径复用，重入时栈上隔离）。 */
+    struct BatchWorkspace
+    {
+        std::vector<RightNodeRecord> records {};
+        std::vector<double> rawX {};
+        std::vector<double> rawZ {};
+        std::vector<double> rawLvl {};
+        AlignedBuffer<double> pointDistBuf {};
+        std::vector<double> nodeResults {};
+    };
+
     /**
      * @brief 调用 target.get_locations_for_posture(graphNode) 并将坐标追加到平铺点缓冲。
+     * @param ws 当前调用所属工作区。
      * @param target body_target 或 surface_target 对象指针。
      * @param graphNode 当前姿态图节点。
      * @returns 本次成功追加的位置点个数。
      */
-    [[nodiscard]] auto AppendTargetLocations(PyObjectPtr target, PyObjectPtr graphNode) -> std::uint32_t
+    [[nodiscard]] auto AppendTargetLocations(BatchWorkspace& ws, PyObjectPtr target, PyObjectPtr graphNode) -> std::uint32_t
     {
         const auto& attrs { GetPostureAttrs() };
         auto fnRef { PyRef::Adopt(PyObject_GetAttr(target, attrs.attrGetLocationsForPosture)) };
@@ -651,9 +716,9 @@ private:
             double lvl {};
             if (ExtractLocationCoords(locRef.Get(), target, x, z, lvl))
             {
-                rawX.push_back(x);
-                rawZ.push_back(z);
-                rawLvl.push_back(lvl);
+                ws.rawX.push_back(x);
+                ws.rawZ.push_back(z);
+                ws.rawLvl.push_back(lvl);
                 ++added;
             }
         }
@@ -663,15 +728,16 @@ private:
 
     /**
      * @brief 释 GIL 状态下的 AVX2 4 路批量点距内核（覆盖直达与单/双经停三角路径）。
+     * @param ws 当前工作区。
      * @param params 参数包。
      * @param pointCount 平铺点总数。
      */
-    auto ComputeAllPointDistancesAvx2(const RightBatchParams& params, std::size_t pointCount) noexcept -> void
+    auto ComputeAllPointDistancesAvx2(BatchWorkspace& ws, const RightBatchParams& params, std::size_t pointCount) noexcept -> void
     {
-        const auto* xPtr { rawX.data() };
-        const auto* zPtr { rawZ.data() };
-        const auto* lPtr { rawLvl.data() };
-        auto* outPtr { pointDistBuf.Data() };
+        const auto* xPtr { ws.rawX.data() };
+        const auto* zPtr { ws.rawZ.data() };
+        const auto* lPtr { ws.rawLvl.data() };
+        auto* outPtr { ws.pointDistBuf.Data() };
 
         const auto signMask { _mm256_set1_pd(-0.0) };
         const auto vFloorPen { _mm256_set1_pd(params.floorPenalty) };
@@ -743,27 +809,32 @@ private:
             const auto vDl2 { _mm256_andnot_pd(signMask, _mm256_sub_pd(vPl, vVl2)) };
             const auto vTot2 { _mm256_add_pd(vBase2, _mm256_add_pd(_mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(vDx2, vDx2), _mm256_mul_pd(vDz2, vDz2))), _mm256_mul_pd(vDl2, vFloorPen))) };
 
-            _mm256_store_pd(outPtr + i, _mm256_min_pd(vTot1, vTot2));
+            // 双侧 NaN 安全最小值：若单侧经停点为 NaN，保留另一侧有限值
+            const auto m1 { _mm256_min_pd(vTot1, vTot2) };
+            const auto m2 { _mm256_min_pd(vTot2, vTot1) };
+            const auto m1Valid { _mm256_cmp_pd(m1, m1, _CMP_ORD_Q) };
+            _mm256_store_pd(outPtr + i, _mm256_blendv_pd(m2, m1, m1Valid));
         }
         for (; i < pointCount; ++i)
         {
             const auto t1 { dSimVia1 + ScalarAdmissibleDistance(params.viaX1, params.viaZ1, params.viaLvl1, xPtr[i], zPtr[i], lPtr[i], params.floorPenalty) };
             const auto t2 { dSimVia2 + ScalarAdmissibleDistance(params.viaX2, params.viaZ2, params.viaLvl2, xPtr[i], zPtr[i], lPtr[i], params.floorPenalty) };
-            outPtr[i] = (t1 < t2) ? t1 : t2;
+            outPtr[i] = std::fmin(t1, t2);
         }
     }
 
     /**
      * @brief 从平铺点距数组规约出每个节点的最终可采纳启发值（含 put_in_inventory 原地短路与步长加成）。
+     * @param ws 当前工作区。
      * @param params 参数包。
      */
-    auto ReduceNodesFromPointDistances(const RightBatchParams& params) noexcept -> void
+    auto ReduceNodesFromPointDistances(BatchWorkspace& ws, const RightBatchParams& params) noexcept -> void
     {
-        const auto* distPtr { pointDistBuf.Data() };
-        const auto* xPtr { rawX.data() };
-        const auto* zPtr { rawZ.data() };
-        const auto* lPtr { rawLvl.data() };
-        const auto recCount { records.size() };
+        const auto* distPtr { ws.pointDistBuf.Data() };
+        const auto* xPtr { ws.rawX.data() };
+        const auto* zPtr { ws.rawZ.data() };
+        const auto* lPtr { ws.rawLvl.data() };
+        const auto recCount { ws.records.size() };
 
         const auto checkPutInInv { params.viaMode != 0 && params.isPutInInventory };
         auto putInInvShortcut { 0.0 };
@@ -773,14 +844,13 @@ private:
             if (params.viaMode == 2)
             {
                 const auto alt { ScalarAdmissibleDistance(params.simX, params.simZ, params.simLvl, params.viaX2, params.viaZ2, params.viaLvl2, params.floorPenalty) };
-                if (alt < putInInvShortcut)
-                    putInInvShortcut = alt;
+                putInInvShortcut = std::fmin(putInInvShortcut, alt);
             }
         }
 
         for (std::size_t k {}; k < recCount; ++k)
         {
-            const auto& rec { records[k] };
+            const auto& rec { ws.records[k] };
             const auto addStep { (rec.flags & 0x01U) != 0 };
             const auto isMobile { (rec.flags & 0x02U) != 0 };
             const auto applyPutInInv { checkPutInInv && isMobile };
@@ -814,21 +884,37 @@ private:
                 best = params.costStandard;
             if (addStep)
                 best += params.costStandard;
-            nodeResults[k] = best;
+            ws.nodeResults[k] = best;
         }
     }
 
-    /** @brief 可复用的节点元数据缓冲。 */
-    std::vector<RightNodeRecord> records {};
-    /** @brief 可复用的平铺 X 坐标缓冲。 */
-    std::vector<double> rawX {};
-    /** @brief 可复用的平铺 Z 坐标缓冲。 */
-    std::vector<double> rawZ {};
-    /** @brief 可复用的平铺楼层缓冲。 */
-    std::vector<double> rawLvl {};
-    /** @brief 32 字节对齐 AVX2 点距输出缓冲。 */
-    AlignedBuffer<double> pointDistBuf {};
-    /** @brief 可复用的每节点最终启发值结果缓冲。 */
-    std::vector<double> nodeResults {};
+    /** @brief 主路径复用的工作区。 */
+    BatchWorkspace primaryWs {};
+    /** @brief 重入防护标志。 */
+    bool inUse {};
 };
+
+/**
+ * @brief 非 inline 导出的右向 PostureGraph 批量启发入口（将 AVX2 代码隔离在本编译单元内）。
+ */
+[[nodiscard]] auto ComputePostureHeuristicsBatchDirect(
+    PyObjectPtr nodesList,
+    PyObjectPtr outDict,
+    PyObjectPtr destTargetsSet,
+    PyObjectPtr interactionSim,
+    PyObjectPtr pathLeftLast,
+    PyObjectPtr mobileNodeType,
+    const RightBatchParams& params
+) -> PySsize
+{
+    return PostureHeuristicEngine::Instance().ComputeRightBatchDirect(
+        nodesList,
+        outDict,
+        destTargetsSet,
+        interactionSim,
+        pathLeftLast,
+        mobileNodeType,
+        params
+    );
+}
 }

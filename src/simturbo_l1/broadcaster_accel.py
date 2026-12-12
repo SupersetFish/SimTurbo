@@ -101,12 +101,18 @@ def _run_native_broadcaster_pass(service, current_broadcasters, valid_bcs, nativ
     obj_z = array.array("d")
     obj_is_sim = bytearray(obj_n)
     obj_transforms = [None] * obj_n
+    nan_val = float("nan")
 
     for i, obj in enumerate(objs):
-        tr, ox, oz, _ = _extract_obj_transform_and_xz(obj)
+        tr, ox, oz, has_pos = _extract_obj_transform_and_xz(obj)
         obj_transforms[i] = tr
-        obj_x.append(ox)
-        obj_z.append(oz)
+        # 无位置物体写入 NaN：C++23 AVX2 内核对 NaN 保守放行，绝不误裁无坐标对象
+        if has_pos:
+            obj_x.append(ox)
+            obj_z.append(oz)
+        else:
+            obj_x.append(nan_val)
+            obj_z.append(nan_val)
         if getattr(obj, "is_sim", False):
             obj_is_sim[i] = 1
 
@@ -127,10 +133,16 @@ def _run_native_broadcaster_pass(service, current_broadcasters, valid_bcs, nativ
             fl |= _FLAG_HAS_BOUNDS
         bc_flags[j] = fl
 
-    hit_objs, hit_bcs, skipped = native_mod.filter_broadcaster_batch(
-        obj_x, obj_z, obj_is_sim, bc_x, bc_z, bc_r2, bc_flags
-    )
+    # 阶段 1（纯计算无副作用）：若原生内核调用失败，安全返回 None 由调用方退回纯 Python 路径
+    try:
+        hit_objs, hit_bcs, skipped = native_mod.filter_broadcaster_batch(
+            obj_x, obj_z, obj_is_sim, bc_x, bc_z, bc_r2, bc_flags
+        )
+    except Exception:
+        CONFIG.record_error("native_l2")
+        return None
 
+    # 阶段 2（真实副作用派发）：一旦进入此阶段异常直接上报，绝不再二次回退重派广播效果
     is_loc_affected = service._is_location_affected
     affected_flags = bytearray(obj_n)
     killed_flags = bytearray(obj_n)
@@ -193,16 +205,15 @@ def fast_broadcaster_update(service, use_native=True):
 
         obj_cache = getattr(service, "_object_cache", None)
         native_mod = get_native() if use_native else None
+        native_done = False
 
         if valid_bcs and native_mod is not None and len(valid_bcs) >= 2:
-            try:
-                skipped, checked = _run_native_broadcaster_pass(service, current_broadcasters, valid_bcs, native_mod)
-            except Exception:
-                CONFIG.record_error("native_l2")
-                # 回退走下方纯 Python 路径
-                native_mod = None
+            native_res = _run_native_broadcaster_pass(service, current_broadcasters, valid_bcs, native_mod)
+            if native_res is not None:
+                skipped, checked = native_res
+                native_done = True
 
-        if not (valid_bcs and native_mod is not None and len(valid_bcs) >= 2):
+        if not native_done:
             is_loc_affected = service._is_location_affected
             if sim_entries or obj_entries:
                 for obj in service._get_all_objects_gen():
@@ -278,11 +289,8 @@ def install():
     def _wrapped_broadcaster_update(self):
         if not CONFIG.is_active("broadcaster_accel"):
             return orig(self)
-        try:
-            return fast_broadcaster_update(self)
-        except Exception:
-            CONFIG.record_error("broadcaster_accel")
-            return orig(self)
+        # fast_broadcaster_update 内部已经将纯计算与副作用分离；此处绝不捕获副作用异常再重跑 orig(self)
+        return fast_broadcaster_update(self)
 
     _wrapped_broadcaster_update._simturbo_l1_bc = True
     _wrapped_broadcaster_update._simturbo_l1_orig = orig

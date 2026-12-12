@@ -23,8 +23,8 @@
 タイムスライス値の調整やタイムアウト強制破棄のみを行う従来のスクリプト Mod とは異なり、SimTurbo は大規模区画における計算量そのものを削減し、1 分間に数百万回発生する Python インタプリタフレームおよび一時オブジェクト割り当てを排除します。さらに、ハードウェア単調クロックに基づく閉ループ適応ペーシング制御と、原因 Mod を特定できる決定論的ライブロック監視機能（`simturbo.diag`）を統合しています。
 
 - **ゲーム本体のバイナリ改変なし**：`Game/Bin` 配下の公式ファイルには一切手を加えません。
-- **再現可能なクラウドビルドと署名証明**：Release バイナリは GitHub Actions 上で公開ソースから自動ビルドされ、[Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) により暗号署名されます。
-- **厳密なセマンティクス等価性**：75 件の EA `v1.130` バイトコード契約検査と 18 組の等価性・参照カウントリーク検証を通過しており、ゲームプレイ仕様の削減はありません。
+- **再現可能なクラウドビルドと署名証明**：Release バイナリは `/MT` 静的リンク（外部 VC++ ランタイム不要）で GitHub Actions 上で公開ソースから自動ビルドされ、[Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations) により暗号署名されます。
+- **厳密なセマンティクス等価性**：75 件の EA `v1.130` バイトコード契約検査と 19 組の等価性・監査回帰・参照カウントリーク検証を通過しており、ゲームプレイ仕様の削減はありません。
 - **全 18 言語版に完全対応**：エンジン内部シンボルのみを扱うため STBL 文字列の上書きがなく、すべての公式言語版 *The Sims 4* で動作します。チートコンソール出力は `en` / `zh-CN` / `zh-TW` / `ja` / `ko` を自動判別します。
 - **実行時の無損失ホット切替**：ゲーム内で `simturbo.l1 off` / `simturbo.l1 on` を実行することで、標準実装とのリアルタイム A/B 比較が可能です。
 
@@ -53,7 +53,7 @@ Ryzen 7 9800X3D・RTX 5080・32 GB RAM といったハイエンド環境でも�
 ```mermaid
 flowchart TB
     Game["The Sims 4 (CPython 3.7.0 x64 Simulation Loop)"] --> Bridge["simturbo_l1 Bridge & Fault Isolation"]
-    Bridge --> Native["simturbo_native_x64.pyd (10 C++23 Modules / AVX2 / 45 Exports)"]
+    Bridge --> Native["simturbo_native_x64.pyd (10 C++23 Modules / AVX2 / 48 Exports)"]
     Bridge --> Coexist["Soft Coexistence Detector (SFU v3 / Unclogger)"]
 
     subgraph NativeCore["C++23 + AVX2 Native Runtime"]
@@ -104,9 +104,9 @@ flowchart TB
 | **コッパーデール高校（3,642 物体・54 分）** | 重度停止密度（`>= 500 ms`） | `0.158%`（122 枠） | **`0.018%`**（10 / 54,207 枠） | **密度 18× 低減** |
 | **住宅区画（26 分・20,775 アクティブ枠）** | 全体 / 1 倍速 `Zone.update` 平均 | — | **`6.11 ms` / `2.98 ms`**（`P50 < 2 ms`） | **`>= 33 ms` 枠 3.1%** |
 
-### B. 再現可能な CPython 3.7.0 マイクロベンチマーク（全 19 項目・`v1.0.0`）
+### B. 再現可能な CPython 3.7.0 マイクロベンチマーク（全 19 項目・`v1.0.1`）
 
-| ベンチマーク | ワークロード（完全等価性検証済み） | ベースライン | SimTurbo `v1.0.0` | 高速化倍率 |
+| ベンチマーク | ワークロード（完全等価性検証済み） | ベースライン | SimTurbo `v1.0.1` | 高速化倍率 |
 | :--- | :--- | ---: | ---: | :---: |
 | **Bench A** | `configparser.read` 反復読み込み（×1,500） | `669.8 ms` | **`7.7 ms`** | **87.2×** |
 | **Bench B** | `@cached_test` ディスクリプタ（×60k） | `31.7 ms` | **`15.0 ms`** | **2.11×** |
@@ -132,7 +132,7 @@ flowchart TB
 
 ## インストールと使用方法
 
-1. [Releases](https://github.com/SupersetFish/SimTurbo/releases/latest) から `SimTurbo_v1.0.0.zip` をダウンロードします（Windows 10/11 64-bit・AVX2 対応 CPU 必須）。
+1. [Releases](https://github.com/SupersetFish/SimTurbo/releases/latest) から `SimTurbo_v1.0.1.zip` をダウンロードします（Windows 10/11 64-bit・`/MT` 静的リンク、非 AVX2 CPU では実行時 CPUID 検出により純 Python エンジンへ自動フォールバック）。
 2. `ドキュメント\Electronic Arts\The Sims 4\Mods\` へ展開し、`.ts4script` と `.pyd` が **`Mods` 直下から最大 1 階層以内**（`Mods\SimTurbo\`）に配置されていることを確認します。
 3. `localthumbcache.package` を削除し、ゲーム設定でカスタムコンテンツとスクリプト Mod を有効にして起動します。
 4. ゲーム内で `Ctrl + Shift + C` を押し、`simturbo.status` / `simturbo.diag` / `simturbo.l1 off|on` / `simturbo.mod <module> on|off` / `simturbo.topk <1-12>` を利用できます。

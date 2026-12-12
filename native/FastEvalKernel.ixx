@@ -350,10 +350,8 @@ inline std::size_t evalBoundPoolCount {};
 auto EvalBoundMethodDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<EvalBoundMethodObject>>(selfObj) };
-    PyDecRef(self->descr);
-    PyDecRef(self->boundTarget);
-    self->descr = nullptr;
-    self->boundTarget = nullptr;
+    PyClear(self->descr);
+    PyClear(self->boundTarget);
     self->execFn = nullptr;
 
     if (evalBoundPoolCount < evalBoundPoolCap)
@@ -363,6 +361,22 @@ auto EvalBoundMethodDealloc(PyObjectPtr selfObj) noexcept -> void
     }
     PyObject_Free(selfObj);
 }
+
+/** @brief 暴露 __func__ 只读属性，返回底层描述符对象（兼容 Python 内省与覆写检测）。 */
+[[nodiscard]] auto EvalBoundMethodGetFunc(PyObjectPtr selfObj, RawPtr<void>) noexcept -> PyObjectPtr
+{
+    auto* self { reinterpret_cast<RawPtr<EvalBoundMethodObject>>(selfObj) };
+    if (self->descr == nullptr)
+        return ReturnPyNone();
+    PyIncRef(self->descr);
+    return self->descr;
+}
+
+/** @brief EvalBoundMethod 属性定义表。 */
+inline PyGetSetDef evalBoundMethodGetSet[] {
+    { "__func__", &EvalBoundMethodGetFunc, nullptr, "Underlying native descriptor.", nullptr },
+    { nullptr, nullptr, nullptr, nullptr, nullptr }
+};
 
 /**
  * @brief EvalBoundMethod tp_call 入口：直接分派至所属 C++ 函数指针。
@@ -391,7 +405,7 @@ inline PyTypeObject EvalBoundMethodType {
     tpFlagsDefault,
     "Pooled zero-frame bound method for BBXY SimTurbo L3 evaluators.",
     nullptr, nullptr, nullptr,
-    0, nullptr, nullptr, nullptr, nullptr, nullptr,
+    0, nullptr, nullptr, nullptr, nullptr, evalBoundMethodGetSet,
     nullptr, nullptr, nullptr, nullptr,
     0, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -1791,17 +1805,11 @@ struct FastSatisfiesDesireObject
     if (!affRef)
         return nullptr;
 
-    // 优先直读 _commodity_flags 避免 classproperty 栈帧；若不存在则回退 commodity_flags
-    auto cflagsRef { PyRef::Adopt(PyObject_GetAttr(affRef.Get(), attrs.attrPrivCommodityFlags)) };
+    // 直接通过 commodity_flags 读取，确保 GrabServingSuperInteraction 等覆写类属性 100% 生效；
+    // 常规 Interaction.commodity_flags 已被原生 FastFrozensetClassProp 接管，仍保持零 Python 栈帧开销
+    auto cflagsRef { PyRef::Adopt(PyObject_GetAttr(affRef.Get(), attrs.attrCommodityFlags)) };
     if (!cflagsRef)
-    {
-        if (PyErr_ExceptionMatches(PyExc_AttributeError) == 0)
-            return nullptr;
-        PyErr_Clear();
-        cflagsRef = PyRef::Adopt(PyObject_GetAttr(affRef.Get(), attrs.attrCommodityFlags));
-        if (!cflagsRef)
-            return nullptr;
-    }
+        return nullptr;
 
     auto formerlyRef { PyRef::Adopt(PyObject_GetAttr(selfObj, attrs.attrFormerlyScoredMotives)) };
     if (!formerlyRef)
@@ -1946,7 +1954,7 @@ struct FastEventProcessTestObject
             auto cbMapRef { PyRef::Adopt(PyObject_GetAttr(selfObj, attrs.attrTestEventCallbackMap)) };
             if (!cbMapRef)
                 return nullptr;
-            if (cbMapRef.Get()->obType == &PyDict_Type)
+            if (PyType_IsSubtype(cbMapRef.Get()->obType, &PyDict_Type) != 0)
             {
                 auto keyTup { PyRef::Adopt(PyTuple_New(2)) };
                 if (!keyTup)
@@ -1958,11 +1966,26 @@ struct FastEventProcessTestObject
                 PyTuple_SetItem(keyTup.Get(), 0, evType);
                 PyTuple_SetItem(keyTup.Get(), 1, pyNone);
 
-                auto* handlers { PyDict_GetItem(cbMapRef.Get(), keyTup.Get()) };
+                // PyDict_GetItemWithError 不会触发 defaultdict.__missing__，既零污染又精准区分未命中与异常
+                auto* handlers { PyDict_GetItemWithError(cbMapRef.Get(), keyTup.Get()) };
                 if (handlers == nullptr)
+                {
+                    if (PyErr_Occurred() != nullptr)
+                    {
+                        if (PyErr_ExceptionMatches(PyExc_TypeError) != 0)
+                            PyErr_Clear();
+                        else
+                            return nullptr;
+                    }
+                    else
+                    {
+                        return ReturnPyNone();
+                    }
+                }
+                else if (IsAnySetObject(handlers) && PySet_Size(handlers) == 0)
+                {
                     return ReturnPyNone();
-                if (IsAnySetObject(handlers) && PySet_Size(handlers) == 0)
-                    return ReturnPyNone();
+                }
             }
         }
     }
@@ -1974,7 +1997,7 @@ struct FastEventProcessTestObject
 auto FastEventProcessTestDealloc(PyObjectPtr selfObj) noexcept -> void
 {
     auto* self { reinterpret_cast<RawPtr<FastEventProcessTestObject>>(selfObj) };
-    PyDecRef(self->origFn);
+    PyClear(self->origFn);
     PyObject_Free(selfObj);
 }
 

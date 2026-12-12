@@ -23,8 +23,8 @@
 타임슬라이스 수치만 조정하거나 타임아웃으로 요소를 강제 제거하는 기존 스크립트 모드와 달리, SimTurbo는 대형 부지의 알고리즘 복잡도를 직접 낮추고 분당 수백만 회 발생하는 Python 인터프리터 스택 프레임 및 임시 객체 할당을 제거합니다. 또한 하드웨어 단조 클록 기반 폐루프 적응형 페이싱 제어기와 문제 모드를 추적하는 결정론적 라이브락 감시기(`simturbo.diag`)를 통합 제공합니다.
 
 - **게임 바이너리 무수정**: `Game/Bin` 내 공식 실행 파일이나 DLL을 일절 수정하지 않습니다.
-- **재현 가능한 클라우드 빌드 및 증명 서명**: Release 바이너리는 GitHub Actions에서 공개 소스로부터 자동 빌드되며 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations)으로 암호화 서명됩니다.
-- **엄격한 의미적 동등성**: 75개 EA `v1.130` 바이트코드 계약 검증과 18개 동등성/참조 카운트 누수 테스트를 통과했으며 게임플레이 기능을 축소하지 않습니다.
+- **재현 가능한 클라우드 빌드 및 증명 서명**: Release 바이너리는 `/MT` 정적 링크(추가 VC++ 런타임 불필요)로 GitHub Actions에서 공개 소스로부터 자동 빌드되며 [Build Provenance Attestation](https://github.com/SupersetFish/SimTurbo/attestations)으로 암호화 서명됩니다.
+- **엄격한 의미적 동등성**: 75개 EA `v1.130` 바이트코드 계약 검증과 19개 동등성/회귀/참조 카운트 누수 테스트를 통과했으며 게임플레이 기능을 축소하지 않습니다.
 - **모든 공식 언어 호환**: 엔진 내부 심볼 계층에서만 동작(STBL 문자열 덮어쓰기 없음)하여 *The Sims 4*의 18개 공식 언어 버전 모두와 호환됩니다. 콘솔 응답은 `en`, `zh-CN`, `zh-TW`, `ja`, `ko`를 자동 감지합니다.
 - **실시간 무손실 전환**: `simturbo.l1 off` / `simturbo.l1 on`으로 게임 도중 순정 구현과 즉시 비교할 수 있습니다.
 
@@ -53,7 +53,7 @@ Ryzen 7 9800X3D, RTX 5080, 32 GB RAM 같은 최상위 시스템에서도 대형 
 ```mermaid
 flowchart TB
     Game["The Sims 4 (CPython 3.7.0 x64 Simulation Loop)"] --> Bridge["simturbo_l1 Bridge & Fault Isolation"]
-    Bridge --> Native["simturbo_native_x64.pyd (10 C++23 Modules / AVX2 / 45 Exports)"]
+    Bridge --> Native["simturbo_native_x64.pyd (10 C++23 Modules / AVX2 / 48 Exports)"]
     Bridge --> Coexist["Soft Coexistence Detector (SFU v3 / Unclogger)"]
 
     subgraph NativeCore["C++23 + AVX2 Native Runtime"]
@@ -104,9 +104,9 @@ flowchart TB
 | **코퍼데일 고등학교 (3,642 오브젝트, 54분)** | 심각 정지 밀도 (`>= 500 ms`) | `0.158%` (122 프레임) | **`0.018%`** (10 / 54,207) | **밀도 18× 감소** |
 | **주거 부지 (26분, 20,775 활성 프레임)** | 전체 / 1배속 평균 `Zone.update` | — | **`6.11 ms` / `2.98 ms`** (`P50 < 2 ms`) | **`>= 33 ms` 비율 3.1%** |
 
-### B. 재현 가능한 CPython 3.7.0 마이크로 벤치마크 (19종, `v1.0.0`)
+### B. 재현 가능한 CPython 3.7.0 마이크로 벤치마크 (19종, `v1.0.1`)
 
-| 벤치마크 | 워크로드 (완전 동등성 검증 완료) | 기준 시간 | SimTurbo `v1.0.0` | 가속 배율 |
+| 벤치마크 | 워크로드 (완전 동등성 검증 완료) | 기준 시간 | SimTurbo `v1.0.1` | 가속 배율 |
 | :--- | :--- | ---: | ---: | :---: |
 | **Bench A** | `configparser.read` 반복 읽기 (×1,500) | `669.8 ms` | **`7.7 ms`** | **87.2×** |
 | **Bench B** | `@cached_test` 디스크립터 (×60k) | `31.7 ms` | **`15.0 ms`** | **2.11×** |
@@ -132,7 +132,7 @@ flowchart TB
 
 ## 설치 및 사용법
 
-1. [Releases](https://github.com/SupersetFish/SimTurbo/releases/latest)에서 `SimTurbo_v1.0.0.zip`을 다운로드합니다 (Windows 10/11 64-bit, AVX2 지원 CPU 필요).
+1. [Releases](https://github.com/SupersetFish/SimTurbo/releases/latest)에서 `SimTurbo_v1.0.1.zip`을 다운로드합니다 (Windows 10/11 64-bit, `/MT` 정적 링크; 구형 비-AVX2 CPU는 런타임 CPUID 감지 후 순수 Python 엔진으로 안전 폴백).
 2. `문서\Electronic Arts\The Sims 4\Mods\`에 압축을 풀어 `.ts4script`와 `.pyd`가 **`Mods` 기준 최대 1단계 하위 폴더**(`Mods\SimTurbo\`)에 위치하도록 배치합니다.
 3. `localthumbcache.package`를 삭제하고, 게임 설정에서 커스텀 콘텐츠 및 스크립트 모드를 활성화한 뒤 실행합니다.
 4. 게임 내 치트 콘솔(`Ctrl + Shift + C`): `simturbo.status`, `simturbo.diag`, `simturbo.l1 off|on`, `simturbo.mod <module> on|off`, `simturbo.topk <1-12>`.

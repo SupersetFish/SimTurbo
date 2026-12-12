@@ -12,13 +12,34 @@ SimTurbo L2.3 通用算法模块: PostureScoring.build_relationship_bonuses 空�
 """
 import functools
 import time
+import weakref
 
 from simturbo_l1.config import CONFIG
 
 _INSTALLED = False
-_CACHE = {}  # cache_key -> (ts, bonuses_dict)
+# cache_key -> (ts, bonuses_dict, aff_guard, posture_guard)
+_CACHE = {}
 _MAX_CACHE_ENTRIES = 128
 _TTL_SEC = 0.35
+
+
+def _make_identity_guard(obj):
+    """构造防指针地址复用 ABA 的弱引用守卫；不支持弱引用的短生命周期对象退回 None 标识并禁用复用命中。"""
+    if obj is None:
+        return (0, None)
+    try:
+        return (1, weakref.ref(obj))
+    except TypeError:
+        return (2, obj)
+
+
+def _guard_matches(guard, obj):
+    kind, ref = guard
+    if kind == 0:
+        return obj is None
+    if kind == 1:
+        return ref() is obj
+    return ref is obj
 
 
 def clear_posture_cache():
@@ -67,6 +88,10 @@ def install():
     def _cached_build_relationship_bonuses(*args, **kwargs):
         if not CONFIG.is_active("posture_cache"):
             return unwrapped(*args, **kwargs)
+        ckey = None
+        affinity_data = None
+        cur_posture = None
+        now = 0.0
         try:
             offset = 1 if is_cls else 0
             if len(args) <= offset:
@@ -85,23 +110,42 @@ def install():
                     kwargs = dict(kwargs)
                     kwargs["sims_to_consider"] = sims_to_consider
 
+            cur_posture = getattr(sim, "posture", None)
             ckey = _build_cache_key(sim, affinity_data, use_cur, sims_to_consider)
             now = time.perf_counter()
             entry = _CACHE.get(ckey)
-            if entry is not None and (now - entry[0]) <= _TTL_SEC:
+            if (
+                entry is not None
+                and (now - entry[0]) <= _TTL_SEC
+                and _guard_matches(entry[2], affinity_data)
+                and _guard_matches(entry[3], cur_posture)
+            ):
                 CONFIG.record_stat("posture_rel_bonus_hits", 1)
                 return dict(entry[1])
-
-            res = unwrapped(*args, **kwargs)
-            CONFIG.record_stat("posture_rel_bonus_misses", 1)
-            if isinstance(res, dict):
-                if len(_CACHE) >= _MAX_CACHE_ENTRIES:
-                    _CACHE.clear()
-                _CACHE[ckey] = (now, dict(res))
-            return res
         except Exception:
             CONFIG.record_error("posture_cache")
             return unwrapped(*args, **kwargs)
+
+        # 拆离原函数调用：原函数异常直接传播，绝不二次重跑
+        res = unwrapped(*args, **kwargs)
+        try:
+            CONFIG.record_stat("posture_rel_bonus_misses", 1)
+            if isinstance(res, dict) and ckey is not None:
+                if len(_CACHE) >= _MAX_CACHE_ENTRIES:
+                    expired = [k for k, v in _CACHE.items() if (now - v[0]) > _TTL_SEC]
+                    for k in expired:
+                        _CACHE.pop(k, None)
+                    if len(_CACHE) >= _MAX_CACHE_ENTRIES:
+                        _CACHE.clear()
+                _CACHE[ckey] = (
+                    now,
+                    dict(res),
+                    _make_identity_guard(affinity_data),
+                    _make_identity_guard(cur_posture),
+                )
+        except Exception:
+            CONFIG.record_error("posture_cache")
+        return res
 
     _cached_build_relationship_bonuses._simturbo_posture_accel = True
     if is_static:

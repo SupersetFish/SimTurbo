@@ -9,14 +9,12 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing or new release tag to update with cloud-built signed assets (e.g. v1.0.0)"
+        description: "Optional release tag to publish signed cloud-built assets (format: v1.0.1)"
         required: false
         default: ""
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build-windows-x64:
@@ -25,6 +23,9 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      publish: ${{ steps.ver.outputs.publish }}
 
     steps:
       - name: Checkout source
@@ -36,49 +37,73 @@ jobs:
           python-version: "3.7.9"
           architecture: "x64"
 
-      - name: Determine release version tag
+      - name: Determine and validate release version tag
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           $tag = ""
           $publish = "false"
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.release_tag }}") {
-            $tag = "${{ inputs.release_tag }}"
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_TAG) {
+            if ($env:INPUT_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+              throw "Invalid release_tag format: '$($env:INPUT_TAG)'. Expected semantic tag such as v1.0.1."
+            }
+            $tag = $env:INPUT_TAG
             $publish = "true"
-          } elseif ("${{ github.ref_type }}" -eq "tag") {
-            $tag = "${{ github.ref_name }}"
+          } elseif ($env:REF_TYPE -eq "tag") {
+            if ($env:REF_NAME -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+              throw "Invalid git tag format: '$($env:REF_NAME)'."
+            }
+            $tag = $env:REF_NAME
             $publish = "true"
           } else {
-            $tag = "ci-${{ github.sha }}".Substring(0, 10)
+            $tag = "ci-" + $env:COMMIT_SHA.Substring(0, 7)
           }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "publish=$publish" >> $env:GITHUB_OUTPUT
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Output "Resolved tag=$tag publish=$publish"
 
-      - name: Build Sims 4 native extension (python37_x64.dll ABI, /W4 /WX)
+      - name: Build Sims 4 native extension (python37_x64.dll ABI, /MT, /W4 /WX)
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build_native.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify PE imports & exports of simturbo_native_x64.pyd
+      - name: Verify PE ABI, exports & static CRT (/MT) of simturbo_native_x64.pyd
         run: |
           $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $VsPath = & $VsWhere -latest -products * -property installationPath
+          $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $VcVars = Join-Path $VsPath 'VC\Auxiliary\Build\vcvars64.bat'
           $CheckCmd = @"
           @echo off
           call "$VcVars" >nul
-          dumpbin /IMPORTS dist\simturbo_native_x64.pyd | findstr /I "python37_x64.dll"
+          dumpbin /DEPENDENTS dist\simturbo_native_x64.pyd > "%TEMP%\deps.txt"
+          type "%TEMP%\deps.txt"
+          findstr /I "python37_x64.dll" "%TEMP%\deps.txt" >nul
           if errorlevel 1 exit /b 1
-          dumpbin /EXPORTS dist\simturbo_native_x64.pyd | findstr /I "PyInit_simturbo_native_x64"
-          if errorlevel 1 exit /b 1
+          findstr /I "MSVCP140" "%TEMP%\deps.txt" >nul
+          if not errorlevel 1 (
+            echo [ERROR] Unexpected dynamic MSVCP140.dll dependency detected!
+            exit /b 2
+          )
+          findstr /I "VCRUNTIME140" "%TEMP%\deps.txt" >nul
+          if not errorlevel 1 (
+            echo [ERROR] Unexpected dynamic VCRUNTIME140.dll dependency detected!
+            exit /b 3
+          )
+          dumpbin /EXPORTS dist\simturbo_native_x64.pyd | findstr /I "PyInit_simturbo_native_x64" >nul
+          if errorlevel 1 exit /b 4
           "@
           $TmpBat = Join-Path $env:RUNNER_TEMP 'verify_pe.cmd'
-          [IO.File]::WriteAllText($TmpBat, $CheckCmd, [Text.ASCIIEncoding]::new())
+          [IO.File]::WriteAllText($TmpBat, $CheckCmd, [Text.UTF8Encoding]::new($false))
           & cmd.exe /c "`"$TmpBat`""
-          if ($LASTEXITCODE -ne 0) { throw "PE ABI verification failed!" }
-          Write-Output "[PE VERIFIED] Imports python37_x64.dll and exports PyInit_simturbo_native_x64."
+          if ($LASTEXITCODE -ne 0) { throw "PE ABI / static CRT verification failed with exit code $LASTEXITCODE!" }
+          Write-Output "[PE VERIFIED] Imports python37_x64.dll, zero MSVCP140/VCRUNTIME140 dynamic dependency, exports PyInit_simturbo_native_x64."
 
-      - name: Build CI test binary (python37.dll) & run full 18-suite + 19-benchmark verification
+      - name: Build CI test binary (python37.dll) & run full 19-suite + 19-benchmark verification
         env:
           SIMTURBO_NATIVE_PYD: ${{ github.workspace }}\native\build\ci_test_simturbo_native_x64.pyd
         run: |
@@ -89,10 +114,12 @@ jobs:
           Remove-Item -Path $env:SIMTURBO_NATIVE_PYD -Force -ErrorAction SilentlyContinue
 
       - name: Package .ts4script archives & release ZIP
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
           python .\tools\build.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $Tag = "${{ steps.ver.outputs.tag }}"
+          $Tag = $env:RELEASE_TAG
           $StageDir = Join-Path $env:RUNNER_TEMP 'SimTurboStage\SimTurbo'
           if (Test-Path (Split-Path $StageDir -Parent)) { Remove-Item (Split-Path $StageDir -Parent) -Recurse -Force }
           New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
@@ -108,36 +135,52 @@ jobs:
           [IO.File]::WriteAllText($ShaFile, "$Hash  $ZipName`n", [Text.ASCIIEncoding]::new())
           Write-Output "[PACKAGED] $ZipPath ($((Get-Item $ZipPath).Length) bytes) | SHA256=$Hash"
 
-      - name: Generate GitHub Build Provenance Attestation
-        if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            dist/simturbo_native_x64.pyd
-            dist/SimTurbo_${{ steps.ver.outputs.tag }}.zip
-
       - name: Upload workflow build artifact
         uses: actions/upload-artifact@v4
         with:
           name: SimTurbo-${{ steps.ver.outputs.tag }}
           path: |
+            dist/simturbo_native_x64.pyd
             dist/SimTurbo_${{ steps.ver.outputs.tag }}.zip
             dist/SimTurbo_${{ steps.ver.outputs.tag }}.zip.sha256
           retention-days: 30
 
+  attest-and-release:
+    name: Build Provenance Attestation & GitHub Release
+    needs: build-windows-x64
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: SimTurbo-${{ needs.build-windows-x64.outputs.tag }}
+          path: dist
+
+      - name: Generate GitHub Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/simturbo_native_x64.pyd
+            dist/SimTurbo_${{ needs.build-windows-x64.outputs.tag }}.zip
+
       - name: Publish signed cloud-built assets to GitHub Release
-        if: steps.ver.outputs.publish == 'true'
+        if: needs.build-windows-x64.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build-windows-x64.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $Tag = "${{ steps.ver.outputs.tag }}"
-          $ZipPath = "dist\SimTurbo_$Tag.zip"
-          $ShaPath = "dist\SimTurbo_$Tag.zip.sha256"
-          $exists = $true
-          gh release view $Tag --repo ${{ github.repository }} 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
-          if ($exists) {
-            gh release upload $Tag $ZipPath $ShaPath --repo ${{ github.repository }} --clobber
-          } else {
-            gh release create $Tag $ZipPath $ShaPath --repo ${{ github.repository }} --title "SimTurbo $Tag" --generate-notes --latest
-          }
+          set -euo pipefail
+          ZIP_PATH="dist/SimTurbo_${RELEASE_TAG}.zip"
+          SHA_PATH="dist/SimTurbo_${RELEASE_TAG}.zip.sha256"
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP_PATH" "$SHA_PATH" --repo "$GH_REPO" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP_PATH" "$SHA_PATH" --repo "$GH_REPO" --title "SimTurbo ${RELEASE_TAG}" --generate-notes --latest
+          fi

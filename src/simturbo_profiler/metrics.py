@@ -225,6 +225,9 @@ class ProfilerStore(object):
             idx += 1
         pm = PhaseMetrics(final_name)
         self.phases.append(pm)
+        if len(self.phases) > 32:
+            # 保留首个基线阶段与最近 31 个阶段，防止超长会话内存持续增长
+            del self.phases[1:-31]
         self.current = pm
         return pm
 

@@ -11,33 +11,21 @@ SimTurbo L1.5 通用基础设施模块: configparser.ConfigParser.read 透明文
 import configparser
 import functools
 import os
-import time
 
 from simturbo_l1.config import CONFIG
 
 _INSTALLED = False
 _MAX_SNAPSHOTS = 256
-_STAT_TTL_SEC = 0.25
 # cache_key -> (read_ok_tuple, defaults_tuple, sections_tuple)
 _SNAPSHOT_CACHE = {}
-# abs_path -> (checked_ts, (abs_p, mtime_ns, st_size))
-_STAT_CACHE = {}
 
 
 def _stat_file_sig(path_like):
     try:
         path_str = os.fspath(path_like)
         abs_p = os.path.abspath(path_str)
-        now = time.perf_counter()
-        cached = _STAT_CACHE.get(abs_p)
-        if cached is not None and (now - cached[0]) <= _STAT_TTL_SEC:
-            return cached[1]
         st = os.stat(abs_p)
-        sig = (abs_p, st.st_mtime_ns, st.st_size)
-        if len(_STAT_CACHE) >= _MAX_SNAPSHOTS:
-            _STAT_CACHE.clear()
-        _STAT_CACHE[abs_p] = (now, sig)
-        return sig
+        return (abs_p, st.st_mtime_ns, st.st_size)
     except Exception:
         return None
 
@@ -99,7 +87,6 @@ def _invalidate_instance(parser):
 
 def clear_ini_cache():
     _SNAPSHOT_CACHE.clear()
-    _STAT_CACHE.clear()
 
 
 def install():
@@ -119,6 +106,8 @@ def install():
             _invalidate_instance(self)
             return orig_read(self, filenames, encoding=encoding)
 
+        cache_key = None
+        was_empty = False
         try:
             if isinstance(filenames, (str, bytes, os.PathLike)):
                 file_list = (filenames,)
@@ -128,27 +117,25 @@ def install():
             if not file_list:
                 return []
 
-            # 对每个输入路径做轻量 os.stat（微秒级内核属性查询，零文件内容读取/正则开销）
+            # 对每个输入路径做实时 os.stat（微秒级内核查询，零陈旧窗口）
             file_sigs = []
             for fn in file_list:
                 sig = _stat_file_sig(fn)
                 if sig is None:
-                    # 存在不存在的文件时记录缺失标记 (None, fn)，仍支持安全缓存
                     file_sigs.append((None, str(fn)))
                 else:
                     file_sigs.append(sig)
             cache_key = (tuple(file_sigs), _parser_options_key(self, encoding))
 
-            # 情况 1: 同一个 ConfigParser 实例反复 read 相同未改动文件，且期间无任何内存写入
+            # 情况 1: 同一个 ConfigParser 实例反复 read 完全相同的未改动文件，且期间无任何写入
             last_sig = getattr(self, "_simturbo_ini_sig", None)
             if last_sig is not None and last_sig[0] == cache_key:
                 CONFIG.record_stat("ini_reads_cached_same_inst", 1)
                 return list(last_sig[1])
 
-            # 情况 2: 仅当当前解析器为空（或仅由本缓存整批加载过）时允许整批快照覆盖，
-            #         若用户已手动先填充了部分节再叠加 read 其他文件，则安全走原版增量读取
-            is_clean_target = (not self._sections and not self._defaults) or (last_sig is not None)
-            if is_clean_target:
+            # 情况 2: 严格仅当当前解析器为空时才允许整批快照填充，完整保留 cp.read(a); cp.read(b) 合并语义
+            was_empty = (not self._sections and not self._defaults)
+            if was_empty:
                 snap = _SNAPSHOT_CACHE.get(cache_key)
                 if snap is not None:
                     read_ok_tuple, defaults_snap, sections_snap = snap
@@ -156,11 +143,15 @@ def install():
                     self._simturbo_ini_sig = (cache_key, read_ok_tuple)
                     CONFIG.record_stat("ini_reads_cached_snapshot", 1)
                     return list(read_ok_tuple)
+        except Exception:
+            CONFIG.record_error("ini_cache")
+            _invalidate_instance(self)
+            return orig_read(self, filenames, encoding=encoding)
 
-            # 缓存未命中：执行原版磁盘解析；若起始干净则把解析结果存入只读快照
-            was_empty = (not self._sections and not self._defaults)
-            read_ok = orig_read(self, filenames, encoding=encoding)
-            if was_empty:
+        # 缓存未命中：在 try 之外执行原版磁盘读取，确保原版异常如实传播且绝不重复读盘
+        read_ok = orig_read(self, filenames, encoding=encoding)
+        try:
+            if was_empty and cache_key is not None:
                 snap = _capture_snapshot(self, read_ok)
                 if len(_SNAPSHOT_CACHE) >= _MAX_SNAPSHOTS:
                     _SNAPSHOT_CACHE.clear()
@@ -168,11 +159,10 @@ def install():
                 self._simturbo_ini_sig = (cache_key, snap[0])
             else:
                 _invalidate_instance(self)
-            return read_ok
         except Exception:
             CONFIG.record_error("ini_cache")
             _invalidate_instance(self)
-            return orig_read(self, filenames, encoding=encoding)
+        return read_ok
 
     _cached_read._simturbo_ini_cached = True
     _cached_read._simturbo_ini_orig = orig_read
@@ -205,13 +195,30 @@ def install():
 
         setattr(raw_cls, mut_name, _make_mut(orig_mut))
 
-    # 任何通过 ConfigParser.write() 落盘的操作立刻清空 _STAT_CACHE，保证同毫秒写后即读 100% 实时一致
+    # 任何通过 ConfigParser.write() 落盘的操作立刻清空快照缓存，彻底消除 Windows 同毫秒覆写陈旧风险
     orig_write = getattr(raw_cls, "write", None)
     if orig_write is not None and not getattr(orig_write, "_simturbo_ini_write", False):
         @functools.wraps(orig_write)
         def _wrapped_write(self, fp, space_around_delimiters=True):
             res = orig_write(self, fp, space_around_delimiters=space_around_delimiters)
-            _STAT_CACHE.clear()
+            _SNAPSHOT_CACHE.clear()
             return res
         _wrapped_write._simturbo_ini_write = True
         raw_cls.write = _wrapped_write
+
+    # 切图卸载时同步清理 INI 快照缓存，防止跨存档残留
+    try:
+        import zone
+        orig_zone_rm = getattr(zone.Zone, "on_remove", None)
+        if orig_zone_rm is not None and not getattr(orig_zone_rm, "_simturbo_ini_zone_clean", False):
+            @functools.wraps(orig_zone_rm)
+            def _wrapped_zone_rm(self, *args, **kwargs):
+                try:
+                    clear_ini_cache()
+                except Exception:
+                    pass
+                return orig_zone_rm(self, *args, **kwargs)
+            _wrapped_zone_rm._simturbo_ini_zone_clean = True
+            zone.Zone.on_remove = _wrapped_zone_rm
+    except Exception:
+        pass

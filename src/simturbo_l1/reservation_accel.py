@@ -9,6 +9,7 @@ SimTurbo L2.3 通用算法模块: ReservationMixin.may_reserve 空预约 O(1) �
   并在 remove_reservation_handler 删空时将空 WeakSet 归还为空元组 ()，100% 语义等价。
 """
 import functools
+import weakref
 
 from simturbo_l1.config import CONFIG
 
@@ -25,6 +26,12 @@ def install():
     _INSTALLED = True
 
     res_true = ReservationResult.TRUE
+    basic_handler_cls = None
+    try:
+        from reservation.reservation_handler_basic import ReservationHandlerBasic
+        basic_handler_cls = ReservationHandlerBasic
+    except Exception:
+        basic_handler_cls = None
 
     gsi_archiver = None
     try:
@@ -39,15 +46,27 @@ def install():
         @functools.wraps(orig_may_reserve)
         def _fast_may_reserve(self, reserver, *args, reservation_handler=None, _from_reservation_call=False, **kwargs):
             if CONFIG.is_active("reservation_accel"):
-                if not self._reservation_handlers:
-                    if gsi_archiver is None or not getattr(gsi_archiver, "enabled", False):
+                try:
+                    # 仅对无预约处理器、无多部件 (parts)、无自定义参数且未开 GSI 的纯空单件对象走 O(1) 短路
+                    if (
+                        not self._reservation_handlers
+                        and not getattr(self, "parts", None)
+                        and not args
+                        and not kwargs
+                        and (gsi_archiver is None or not getattr(gsi_archiver, "enabled", False))
+                    ):
                         if reservation_handler is None:
-                            if not args and "reservation_interaction" not in kwargs:
-                                CONFIG.record_stat("reservation_empty_fastpaths", 1)
-                                return res_true
-                        elif getattr(reservation_handler, "_reservation_interaction", None) is None:
                             CONFIG.record_stat("reservation_empty_fastpaths", 1)
                             return res_true
+                        if (
+                            basic_handler_cls is not None
+                            and type(reservation_handler) is basic_handler_cls
+                            and getattr(reservation_handler, "_reservation_interaction", None) is None
+                        ):
+                            CONFIG.record_stat("reservation_empty_fastpaths", 1)
+                            return res_true
+                except Exception:
+                    CONFIG.record_error("reservation_accel")
             return orig_may_reserve(
                 self,
                 reserver,
@@ -67,10 +86,17 @@ def install():
         def _reclaiming_remove(self, reservation_handler):
             res = orig_remove(self, reservation_handler)
             if CONFIG.is_active("reservation_accel"):
-                handlers = self._reservation_handlers
-                if not isinstance(handlers, tuple) and len(handlers) == 0:
-                    self._reservation_handlers = ()
-                    CONFIG.record_stat("reservation_weaksets_reclaimed", 1)
+                try:
+                    handlers = self._reservation_handlers
+                    if (
+                        isinstance(handlers, weakref.WeakSet)
+                        and not getattr(handlers, "_iterating", None)
+                        and len(handlers) == 0
+                    ):
+                        self._reservation_handlers = ()
+                        CONFIG.record_stat("reservation_weaksets_reclaimed", 1)
+                except Exception:
+                    CONFIG.record_error("reservation_accel")
             return res
 
         _reclaiming_remove._simturbo_res_reclaim = True
@@ -87,12 +113,18 @@ def install():
         middle_override = any("may_reserve" in cls.__dict__ for cls in mro[go_idx + 1:rm_idx])
         orig_go_may_reserve = GameObject.__dict__.get("may_reserve")
         if (not middle_override) and orig_go_may_reserve is not None and not getattr(orig_go_may_reserve, "_simturbo_go_res_accel", False):
-            rm_may_reserve = ReservationMixin.may_reserve
-
             @functools.wraps(orig_go_may_reserve)
             def _fast_go_may_reserve(self, sim, *args, **kwargs):
-                if CONFIG.is_active("reservation_accel") and not self.children:
-                    return rm_may_reserve(self, sim, *args, **kwargs)
+                can_bypass = False
+                if CONFIG.is_active("reservation_accel"):
+                    try:
+                        can_bypass = not self.children
+                    except Exception:
+                        CONFIG.record_error("reservation_accel")
+                        can_bypass = False
+                if can_bypass:
+                    # 动态读取 ReservationMixin.may_reserve，确保不绕过后加载 Mod 的同类钩子
+                    return ReservationMixin.may_reserve(self, sim, *args, **kwargs)
                 return orig_go_may_reserve(self, sim, *args, **kwargs)
 
             _fast_go_may_reserve._simturbo_go_res_accel = True

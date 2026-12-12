@@ -19,7 +19,7 @@ import functools
 import weakref
 
 from simturbo_l1.config import CONFIG
-from simturbo_l1.native_bridge import get_native
+from simturbo_l1.native_bridge import get_loaded_native, get_native
 
 _INSTALLED = False
 _ACTIVE_MODE = "OFF"  # "OFF" | "PY" | "NATIVE"
@@ -99,6 +99,10 @@ def _make_fast_is_valid_target(caches_mod, double_resolver_cls):
 
     is_valid_target._simturbo_hotpath_owned = True
     is_valid_target.cache = cache
+    try:
+        caches_mod.all_cached_functions.add(is_valid_target)
+    except Exception:
+        pass
     return classmethod(is_valid_target)
 
 
@@ -454,10 +458,12 @@ def apply_state():
                 _safe_setattr(inter_cls, "commodity_flags", _ORIG["Interaction_commodity_flags"])
 
         # 13. [L3.0] Interaction.is_affordance_available（零帧类方法描述符）
+        expected_is_avail = _ORIG.get("Interaction_is_avail_fn")
         if inter_cls is not None and "Interaction_is_avail_fn" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_is_affordance_available"):
                 impl = native_mod.make_fast_is_affordance_available(_ORIG["Interaction_is_avail_fn"])
                 if _safe_setattr(inter_cls, "is_affordance_available", impl):
+                    expected_is_avail = impl
                     applied += 1
             else:
                 _safe_setattr(inter_cls, "is_affordance_available", _ORIG["Interaction_is_avail_raw"])
@@ -500,28 +506,40 @@ def apply_state():
             else:
                 _safe_setattr(ems_cls, "_process_test_event", _ORIG["EMS_process_test_event"])
 
-        # 18. [4.0] SuperInteraction.potential_interactions（零生成器 C++23 AOP 构造管线）
+        # 18. [4.0] SuperInteraction.potential_interactions（统一 AOP ID 源 + 零生成器 C++23 AOP 构造管线）
         si_cls = _ORIG.get("SuperInteraction")
         aop_cls_4 = _ORIG.get("AffordanceObjectPair")
         if si_cls is not None and aop_cls_4 is not None and "SI_potential_interactions_fn" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_potential_interactions"):
+                orig_id_gen = _ORIG.get("AffordanceObjectPair_get_next_aop_id")
+                if orig_id_gen is not None and hasattr(native_mod, "next_aop_id") and hasattr(native_mod, "sync_aop_id_counter"):
+                    cur_uid = getattr(orig_id_gen, "_next_uid", None)
+                    if isinstance(cur_uid, int) and cur_uid >= 1:
+                        native_mod.sync_aop_id_counter(cur_uid)
+                    _safe_setattr(aop_cls_4, "get_next_aop_id", staticmethod(native_mod.next_aop_id))
                 impl = native_mod.make_fast_potential_interactions(
                     aop_cls_4,
                     _ORIG["SOURCE_AUTONOMY"],
                     _ORIG["SI_potential_interactions_fn"],
                     _ORIG.get("SI_generate_aop_fn"),
                     _ORIG.get("fast_base_ref"),
+                    _ORIG.get("AffordanceObjectPair_init"),
                 )
                 if _safe_setattr(si_cls, "potential_interactions", impl):
                     applied += 1
             else:
+                if "AffordanceObjectPair_get_next_aop_id" in _ORIG:
+                    _safe_setattr(aop_cls_4, "get_next_aop_id", _ORIG["AffordanceObjectPair_get_next_aop_id"])
                 _safe_setattr(si_cls, "potential_interactions", _ORIG["SI_potential_interactions_raw"])
 
         # 19. [4.0] ScriptObject.super_affordances（静态过滤缓存 + 三阶段零帧 C 迭代器）
         so_cls = _ORIG.get("ScriptObject")
         if so_cls is not None and "ScriptObject_super_affordances_fn" in _ORIG:
             if want_native and hasattr(native_mod, "make_fast_super_affordances"):
-                impl = native_mod.make_fast_super_affordances(_ORIG["ScriptObject_super_affordances_fn"])
+                impl = native_mod.make_fast_super_affordances(
+                    _ORIG["ScriptObject_super_affordances_fn"],
+                    expected_is_avail,
+                )
                 if _safe_setattr(so_cls, "super_affordances", impl):
                     applied += 1
             else:
@@ -566,8 +584,18 @@ def restore_orig():
         _safe_setattr(bo_cls, "ref", _ORIG["BaseObject_ref"])
 
     aop_cls = _ORIG.get("AffordanceObjectPair")
-    if aop_cls is not None and "AffordanceObjectPair_target" in _ORIG:
-        _safe_setattr(aop_cls, "target", _ORIG["AffordanceObjectPair_target"])
+    if aop_cls is not None:
+        if "AffordanceObjectPair_target" in _ORIG:
+            _safe_setattr(aop_cls, "target", _ORIG["AffordanceObjectPair_target"])
+        if "AffordanceObjectPair_get_next_aop_id" in _ORIG:
+            orig_id_gen = _ORIG["AffordanceObjectPair_get_next_aop_id"]
+            loaded_native = get_loaded_native()
+            if loaded_native is not None and hasattr(loaded_native, "get_aop_id_counter") and hasattr(orig_id_gen, "_next_uid"):
+                try:
+                    orig_id_gen._next_uid = int(loaded_native.get_aop_id_counter())
+                except Exception:
+                    pass
+            _safe_setattr(aop_cls, "get_next_aop_id", orig_id_gen)
 
     sim_cls = _ORIG.get("Sim")
     if sim_cls is not None and "Sim_sim_info" in _ORIG:
@@ -644,14 +672,29 @@ def restore_orig():
     if pme_cls is not None and "PME_intersect" in _ORIG:
         _safe_setattr(pme_cls, "intersect", _ORIG["PME_intersect"])
 
-    native_mod = get_native()
+    clear_hotpath_caches()
+
+    _ACTIVE_MODE = "OFF"
+
+
+def clear_hotpath_caches():
+    """清空热路径缓存（包括 Posture.is_valid_target.cache 与已加载 C++ AOP 管线/PairMemo 缓存）。"""
+    fast_ivt = _ORIG.get("fast_is_valid_target")
+    if fast_ivt is not None:
+        ivt_fn = getattr(fast_ivt, "__func__", fast_ivt)
+        ivt_cache = getattr(ivt_fn, "cache", None)
+        if ivt_cache is not None and hasattr(ivt_cache, "clear"):
+            try:
+                ivt_cache.clear()
+            except Exception:
+                pass
+
+    native_mod = get_loaded_native()
     if native_mod is not None and hasattr(native_mod, "clear_aop_pipeline_caches"):
         try:
             native_mod.clear_aop_pipeline_caches()
         except Exception:
             pass
-
-    _ACTIVE_MODE = "OFF"
 
 
 def install():
@@ -896,6 +939,10 @@ def install():
         from interactions.base.super_interaction import SuperInteraction
         from interactions.context import InteractionContext
         _ORIG.setdefault("AffordanceObjectPair", AffordanceObjectPair)
+        if "get_next_aop_id" in AffordanceObjectPair.__dict__:
+            _ORIG["AffordanceObjectPair_get_next_aop_id"] = AffordanceObjectPair.__dict__["get_next_aop_id"]
+        if "__init__" in AffordanceObjectPair.__dict__:
+            _ORIG["AffordanceObjectPair_init"] = AffordanceObjectPair.__dict__["__init__"]
         pi_raw = SuperInteraction.__dict__.get("potential_interactions")
         pi_fn = pi_raw.__func__ if isinstance(pi_raw, classmethod) else pi_raw
         ga_raw = SuperInteraction.__dict__.get("generate_aop")
@@ -930,6 +977,23 @@ def install():
         if pme_int is not None and callable(pme_int):
             _ORIG["PostureManifestEntry"] = PostureManifestEntry
             _ORIG["PME_intersect"] = pme_int
+    except Exception:
+        pass
+
+    # 切图卸载时自动清理 Posture.is_valid_target 与 C++ AOP/PairMemo 缓存，避免跨地段强引用残留
+    try:
+        from zone import Zone
+        orig_zone_rm = getattr(Zone, "on_remove", None)
+        if orig_zone_rm is not None and not getattr(orig_zone_rm, "_simturbo_hotpath_zone_clean", False):
+            @functools.wraps(orig_zone_rm)
+            def _wrapped_hotpath_zone_rm(self, *args, **kwargs):
+                try:
+                    clear_hotpath_caches()
+                except Exception:
+                    pass
+                return orig_zone_rm(self, *args, **kwargs)
+            _wrapped_hotpath_zone_rm._simturbo_hotpath_zone_clean = True
+            Zone.on_remove = _wrapped_hotpath_zone_rm
     except Exception:
         pass
 

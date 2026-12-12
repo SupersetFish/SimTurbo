@@ -36,10 +36,13 @@ def start_cprofile(duration_sec=15.0):
             max(0.0, STORE.cprof_end_wall - time.perf_counter())
         )
     prof = cProfile.Profile()
+    try:
+        prof.enable()
+    except Exception as exc:
+        return False, "无法启动 cProfile（可能有其他分析器正在运行）: {}".format(exc)
     STORE.cprof_obj = prof
     STORE.cprof_duration = float(duration_sec)
     STORE.cprof_end_wall = time.perf_counter() + float(duration_sec)
-    prof.enable()
     return True, "已启动 C 级 _lsprof 深度采样（时长 {:.0f} 秒，期间正常游玩，结束后自动写入报告）。".format(duration_sec)
 
 
@@ -63,9 +66,13 @@ def finish_cprofile_if_due(force=False):
         st.sort_stats("tottime").print_stats(35)
         label = "{} | {:.1f}s | Zone={}".format(STORE.current.name, STORE.cprof_duration, STORE.zone_name)
         STORE.cprof_reports.append((label, buf.getvalue()))
+        if len(STORE.cprof_reports) > 8:
+            del STORE.cprof_reports[:-8]
         write_report_file(STORE, archive=True)
     except Exception as e:
         STORE.cprof_reports.append(("ERROR", repr(e)))
+        if len(STORE.cprof_reports) > 8:
+            del STORE.cprof_reports[:-8]
     return True
 
 
@@ -160,14 +167,14 @@ def install_hooks():
     # 2. Zone.on_remove - 切图/回世界自动落盘归档
     def _wrap_zone_remove(orig):
         @functools.wraps(orig)
-        def wrapper(self):
+        def wrapper(self, *args, **kwargs):
             try:
                 finish_cprofile_if_due(force=True)
                 if STORE.current.active_frames >= 5:
                     write_report_file(STORE, archive=True)
             except Exception:
                 pass
-            return orig(self)
+            return orig(self, *args, **kwargs)
         return wrapper
 
     _wrap_method(Zone, "on_remove", _wrap_zone_remove)
@@ -191,37 +198,43 @@ def install_hooks():
     _wrap_method(SimFilterService, "update", _make_timed_wrapper("SimFilterService.update"))
     _wrap_method(SimSpawnerService, "update", _make_timed_wrapper("SimSpawnerService.update"))
 
-    # 4. FullAutonomy._run_gen - 生成器每次步进的真实 CPU 时间累计
+    # 4. FullAutonomy._run_gen - 生成器每次步进的真实 CPU 时间累计（单 yield 状态机 + finally 关闭）
     def _wrap_full_autonomy_run_gen(orig):
         @functools.wraps(orig)
         def wrapper(self, timeline, *args, **kwargs):
             gen = orig(self, timeline, *args, **kwargs)
             send_val = None
-            while True:
-                t0 = time.perf_counter()
-                try:
-                    yielded = gen.send(send_val)
-                except StopIteration as stop:
-                    STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t0) * 1000.0)
-                    return stop.value
-                except BaseException:
-                    STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t0) * 1000.0)
-                    raise
-                STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t0) * 1000.0)
-                try:
-                    send_val = yield yielded
-                except GeneratorExit:
-                    gen.close()
-                    raise
-                except BaseException as exc:
-                    t1 = time.perf_counter()
+            pending_exc = None
+            try:
+                while True:
+                    t0 = time.perf_counter()
                     try:
-                        yielded = gen.throw(exc)
+                        if pending_exc is not None:
+                            exc = pending_exc
+                            pending_exc = None
+                            yielded = gen.throw(exc)
+                        else:
+                            yielded = gen.send(send_val)
                     except StopIteration as stop:
-                        STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t1) * 1000.0)
+                        STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t0) * 1000.0)
                         return stop.value
-                    STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t1) * 1000.0)
-                    send_val = yield yielded
+                    except BaseException:
+                        STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t0) * 1000.0)
+                        raise
+                    STORE.add_frame_subsys("FullAutonomy._run_gen", (time.perf_counter() - t0) * 1000.0)
+                    try:
+                        send_val = yield yielded
+                    except GeneratorExit:
+                        gen.close()
+                        raise
+                    except BaseException as exc:
+                        pending_exc = exc
+                        send_val = None
+            finally:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
         return wrapper
 
     _wrap_method(FullAutonomy, "_run_gen", _wrap_full_autonomy_run_gen)

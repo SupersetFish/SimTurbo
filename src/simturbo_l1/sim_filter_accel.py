@@ -33,7 +33,7 @@ _CHEAP_GATE_CLASS_NAMES = frozenset((
 
 
 def _is_cheap_hard_gate(term):
-    if getattr(term, "minimum_filter_score", 0) > 0:
+    if (getattr(term, "minimum_filter_score", 0) or 0) > 0:
         return False
     return type(term).__name__ in _CHEAP_GATE_CLASS_NAMES
 
@@ -68,6 +68,11 @@ def install():
     if orig is None or getattr(orig, "_simturbo_filter_accel", False):
         return
 
+    # 若先加载的第三方选角 Mod（如 NPCC/MCCC/Home Regions）已覆写 _find_sims_matching_filter，则优雅让权
+    orig_mod = str(getattr(orig, "__module__", "") or "")
+    if orig_mod and orig_mod != "filters.sim_filter_service" and not orig_mod.startswith("simturbo_"):
+        return
+
     @functools.wraps(orig)
     def _fast_find_sims_matching_filter(self, constrained_sim_ids=None, **kwargs):
         if not CONFIG.is_active("sim_filter_accel") or getattr(self, "_sim_gsi_logging_data", None) is not None:
@@ -80,28 +85,29 @@ def install():
             if reordered is not filter_terms:
                 CONFIG.record_stat("sim_filter_reordered", 1)
                 filter_terms = reordered
-
             sim_info_manager = services.sim_info_manager()
-            results = []
-            sim_ids = constrained_sim_ids if constrained_sim_ids is not None else sim_info_manager.keys()
-            calc_score = self._calculate_sim_filter_score
-            sim_get = sim_info_manager.get
-            res_append = results.append
-
-            for sim_id in sim_ids:
-                sim_info = sim_get(sim_id)
-                if sim_info is None:
-                    continue
-                result = calc_score(sim_info, filter_terms, **kwargs)
-                if result.score > 0:
-                    res_append(result)
-
-            if self._sim_filter.use_weighted_random and len(results) > TunableSimFilter.TOP_NUMBER_OF_SIMS_TO_LOOK_AT:
-                random.shuffle(results)
-            return results
         except Exception:
             CONFIG.record_error("sim_filter_accel")
             return orig(self, constrained_sim_ids=constrained_sim_ids, **kwargs)
+
+        # 拆离主循环，避免 EA 回调内部异常被误捕获并二次重跑全存档选角打分
+        results = []
+        sim_ids = constrained_sim_ids if constrained_sim_ids is not None else sim_info_manager.keys()
+        calc_score = self._calculate_sim_filter_score
+        sim_get = sim_info_manager.get
+        res_append = results.append
+
+        for sim_id in sim_ids:
+            sim_info = sim_get(sim_id)
+            if sim_info is None:
+                continue
+            result = calc_score(sim_info, filter_terms, **kwargs)
+            if result.score > 0:
+                res_append(result)
+
+        if self._sim_filter.use_weighted_random and len(results) > TunableSimFilter.TOP_NUMBER_OF_SIMS_TO_LOOK_AT:
+            random.shuffle(results)
+        return results
 
     _fast_find_sims_matching_filter._simturbo_filter_accel = True
     _SimFilterRequest._find_sims_matching_filter = _fast_find_sims_matching_filter

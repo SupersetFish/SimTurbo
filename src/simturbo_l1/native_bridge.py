@@ -69,6 +69,11 @@ def get_native():
     return _NATIVE_MOD
 
 
+def get_loaded_native():
+    """无视运行时开关返回已加载的原生模块引用（专供关闭/切图时清理 C++ 缓存与同步状态）。"""
+    return _NATIVE_MOD
+
+
 def get_native_status():
     if not _LOAD_ATTEMPTED:
         load_native()
